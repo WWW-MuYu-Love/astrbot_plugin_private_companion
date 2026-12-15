@@ -514,9 +514,11 @@ class NativePerceptionWebAPI:
         telemetry_activity = telemetry.get("activity")
         if type(telemetry_activity) is not dict:
             telemetry_activity = {}
+        amap = place.get("amap") if type(place.get("amap")) is dict else {}
         return {
             "location": {"available": location.get("available") is True,
-                         "label": text(place.get("area_label"), 80),
+                         "label": text(place.get("area_label") or amap.get("area_label")
+                                       or location.get("label") or place.get("name"), 80),
                          "captured_at": number(location.get("captured_at")),
                          "age_seconds": number(location.get("age_seconds"))},
             "device": {"available": device.get("available") is True,
@@ -557,25 +559,79 @@ class NativePerceptionWebAPI:
         if not status["invokable"]:
             return {"state": "blocked", "reason": status["reason"]}
         external = getattr(app, "external", None)
-        if external is None:
-            return {"state": "ready", "reason": "no_recent_snapshot"}
-        rows = self._reality_result_rows(app, context, REALITY_SNAPSHOT_ACTION)
-        for row in rows:
-            try:
-                reader = native_snapshot if row.get("execution_path") == "astrbot_core" else external.snapshot
-                result, material = (reader(external, row, context, observed_at)
-                                    if reader is native_snapshot else reader(row, context, observed_at))
-                if result["state"] != "succeeded" or material is None:
+        merged = {}
+        captured_at = None
+        if external is not None:
+            rows = self._reality_result_rows(app, context, REALITY_SNAPSHOT_ACTION)
+            for row in rows:
+                try:
+                    reader = native_snapshot if row.get("execution_path") == "astrbot_core" else external.snapshot
+                    result, material = (reader(external, row, context, observed_at)
+                                        if reader is native_snapshot else reader(row, context, observed_at))
+                    if result["state"] != "succeeded" or material is None:
+                        continue
+                    document = json.loads(material.payload)
+                    mobile = document.get("native", {}).get("result", {}).get("snapshot")
+                    if type(mobile) is not dict:
+                        continue
+                    # Fallback merge: newest receipt may have an expired
+                    # location while an older one still carries it (and the
+                    # reverse for device), so keep the newest available
+                    # section of each kind instead of the first row only.
+                    for section in ("location", "device", "activity", "telemetry"):
+                        value = mobile.get(section)
+                        if section not in merged and type(value) is dict \
+                                and value.get("available") is True:
+                            merged[section] = value
+                    if captured_at is None:
+                        captured_at = row["finished_at"] or row["created_at"]
+                    if "location" in merged and "device" in merged:
+                        break
+                except (TaskError, ValueError, TypeError, KeyError, AttributeError):
                     continue
-                document = json.loads(material.payload)
-                mobile = document.get("native", {}).get("result", {}).get("snapshot")
-                if type(mobile) is dict:
-                    return {"state": "available", "reason": "",
-                            "snapshot": self._public_mobile_snapshot(mobile, observed_at),
-                            "captured_at": row["finished_at"] or row["created_at"]}
-            except (TaskError, ValueError, TypeError, KeyError, AttributeError):
-                continue
+        if "location" not in merged or "device" not in merged:
+            # Fallback: receipts expire (~15 min) while the phone keeps
+            # reporting to the gateway; read the live gateway snapshot for
+            # the same private identity. Authorization above still gates.
+            live = self._live_mobile_snapshot(registry, context)
+            for section, value in live.items():
+                if section not in merged and type(value) is dict \
+                        and value.get("available") is True:
+                    merged[section] = value
+        if merged:
+            return {"state": "available", "reason": "",
+                    "snapshot": self._public_mobile_snapshot(merged, observed_at),
+                    "captured_at": captured_at or observed_at.isoformat()}
         return {"state": "ready", "reason": "no_recent_snapshot"}
+
+    @staticmethod
+    def _live_mobile_snapshot(registry, context):
+        """Best-effort live gateway sections; {} when unavailable."""
+        try:
+            getter = getattr(registry, "service", None)
+            service = getter("reality") if callable(getter) else None
+            uid = getattr(getattr(context.actor, "principal", None),
+                          "native_account_id", "")
+            if service is None or type(uid) is not str or not uid:
+                return {}
+            sections = {}
+            for section, method, kwargs in (
+                    ("location", "_mobile_location_snapshot", {"prompt_safe": True}),
+                    ("device", "_mobile_device_snapshot", {}),
+                    ("activity", "_mobile_activity_snapshot", {"prompt_safe": True}),
+                    ("telemetry", "_mobile_telemetry_snapshot", {"prompt_safe": True})):
+                fn = getattr(service, method, None)
+                if not callable(fn):
+                    continue
+                try:
+                    value = fn(uid, **kwargs)
+                except Exception:
+                    continue
+                if type(value) is dict:
+                    sections[section] = value
+            return sections
+        except Exception:
+            return {}
 
     @staticmethod
     def _reality_result_rows(app, context, action):
@@ -689,7 +745,12 @@ class NativePerceptionWebAPI:
         result = repository.latest_analysis(scope=context.scope, resolved=context.actor,
                                             observed_at=observed_at)
         if not result.is_success:
-            return {"state": "blocked", "reason": result.failure.code}
+            code = result.failure.code
+            # Fallback display: an expired/unreadable saved capture is not
+            # an authorization problem; only consent/role failures block.
+            if "consent" not in code and "role_disabled" not in code:
+                return {"state": "empty", "reason": code}
+            return {"state": "blocked", "reason": code}
         rows = result.unwrap()
         if not rows:
             return {"state": "empty"}

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import sys
 from collections.abc import Mapping
 from datetime import datetime
@@ -265,6 +267,25 @@ def _native_summary(controller, source) -> tuple[dict[str, Any] | None, bool]:
     return (dict(raw) if isinstance(raw, Mapping) else None), True
 
 
+def _game_ledger_summary() -> tuple[dict[str, Any] | None, bool]:
+    # External game plugin keeps its own ledger; native service has no tracker.
+    roots = [os.environ.get("ASTRBOT_DATA_DIR", ""), "/AstrBot/data",
+             os.path.expanduser("~/astrbot/data")]
+    for root in roots:
+        if not root:
+            continue
+        path = os.path.join(root, "plugin_data", "astrbot_plugin_game_companion",
+                            "game_token_usage.json")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, Mapping):
+            return {**raw, "available": True, "installed": True}, True
+    return None, False
+
+
 def read_token_sources(controller=None) -> dict[str, dict[str, Any]]:
     """Internal services count their own calls; ordinary core replies stay separate."""
     result = {}
@@ -272,6 +293,8 @@ def read_token_sources(controller=None) -> dict[str, dict[str, Any]]:
         try:
             raw, installed = (_loaded_summary(source) if source == "memory"
                               else _native_summary(controller, source))
+            if raw is None and source == "game":
+                raw, installed = _game_ledger_summary()
             if raw is None:
                 raw = {"available": False, "installed": installed,
                        "reason": (SOURCE_SPECS[source]["display_name"] + "内部统计暂不可用" if source != "memory"

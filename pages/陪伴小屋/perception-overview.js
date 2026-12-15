@@ -475,6 +475,10 @@ window.CompanionPerceptionOverviewPage = (() => {
       no_recent_observation:"摄像头授权已就绪，尚无最近单帧结果",
       reality_private_required:"仅在当前私聊中读取", screen_repository_unavailable:"屏幕解读服务未就绪",
       screen_consent_missing:"等待此私聊屏幕授权", screen_consent_revoked:"此私聊已撤回屏幕授权",
+      screen_read_consent_missing:"等待此私聊屏幕授权", screen_process_consent_missing:"等待此私聊屏幕授权",
+      capability_consent_revoked:"此私聊已撤回授权", screen_package_changed:"屏幕扩展已更新，等待重新确认",
+      screen_tool_unavailable:"屏幕工具暂不可用", screen_capture_reference_mismatch:"暂无已保存解读",
+      screen_original_unavailable:"暂无已保存解读", screen_capture_not_found:"暂无已保存解读",
       capability_not_installed:"Reality 能力尚未登记", capability_not_active:"Reality 能力已停用"})[code]
       || "当前没有可显示的数据";
   }
@@ -1292,7 +1296,7 @@ window.CompanionPerceptionOverviewPage = (() => {
         : runtimeState === "error" ? "读取失败"
           : runtimeState === "loading" ? "读取中"
             : screenResult.state === "empty" ? "已就绪·暂无解读"
-              : screenResult.state === "blocked" ? "需授权" : "未就绪"});
+              : screenResult.state === "blocked" && /consent/.test(screenResult.reason || "") ? "需授权" : "未就绪"});
     channel("device-phone", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"smartphone", title:"手机状态",
       value:phoneValue,
       /* 不再复述卡面里已经有的电量/状态字段，只回答「多久以前、刷新会不会重新采集」。 */
