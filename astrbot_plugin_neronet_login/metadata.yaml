@@ -1,0 +1,21 @@
+name: astrbot_plugin_neronet_login
+display_name: NeroNet 登录
+author: WWW-MuYu-Love
+license: AGPL-3.0-only
+version: 1.0.0
+repo: https://github.com/WWW-MuYu-Love/astrbot_plugin_neronet_login
+description: NeroNet 个人 QQ 扫码登录入口，从 private_companion 陪伴小屋拆出的独立插件。页面显示登录二维码、登录/刷新二维码、退出登录、刷新凭据与重新读取状态；宿主侧 qr-sync/watchdog/run.sh 不变。
+desc: NeroNet 个人 QQ 扫码登录入口（独立插件，页面在插件管理里打开）。
+help: |
+  在 AstrBot 插件管理打开本插件的「NeroNet 登录」页面：
+  - 未登录时点「登录」或「刷新二维码」出码，手机 QQ 扫码（勾选下次登录无需手机确认）
+  - 已登录时可「退出登录」（页面内确认）或「刷新凭据」
+  - 状态只在进页面和点按钮时读取，不自动刷新
+category: 工具
+tags:
+  - NeroNet
+  - QQ
+  - 登录
+support_platforms:
+  - aiocqhttp
+astrbot_version: ">=4.27.2"
