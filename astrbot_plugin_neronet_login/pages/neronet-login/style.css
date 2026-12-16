@@ -23,3 +23,9 @@ button.danger{background:#b3382e;border-color:#b3382e;color:#fff}
   .notice{background:#22301f;color:#a8d5ae}.notice.error{background:#3a2222;color:#f0b3ad}
 }
 .card + .card{margin-top:16px}
+
+.pw{margin-top:20px;padding-top:16px;border-top:1px solid #dde5dc;display:flex;flex-direction:column;gap:8px}
+.pw input{appearance:none;border:1px solid #c9d6c9;border-radius:10px;padding:9px 12px;font-size:14px;background:#fff;color:#223026;width:100%}
+.captcha{display:flex;gap:8px;align-items:center}
+.captcha img{height:40px;border:1px solid #e3eae2;border-radius:8px;background:#fff}
+@media (prefers-color-scheme:dark){.pw{border-color:#2e3831}.pw input{background:#242c27;border-color:#3a463d;color:#e6ede6}}

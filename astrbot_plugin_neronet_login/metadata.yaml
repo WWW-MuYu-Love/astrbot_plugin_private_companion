@@ -2,14 +2,14 @@ name: astrbot_plugin_neronet_login
 display_name: QQ扫码登录
 author: WWW-MuYu-Love
 license: AGPL-3.0-only
-version: 1.1.0
+version: 1.2.0
 repo: https://github.com/WWW-MuYu-Love/astrbot_plugin_neronet_login
-description: QQ 与 QQ 空间分开扫码登录的独立插件。上块 NeroNet 机器人 QQ 二维码/退出/刷新凭据，下块 ptlogin 空间二维码，扫码凭据写给 private_companion；宿主侧 qr-sync/watchdog/run.sh 不变。
-desc: QQ 登录与 QQ 空间登录分开扫码（独立插件，页面在插件管理里打开）。
+description: QQ 与 QQ 空间分开登录的独立插件。上块 NeroNet 机器人 QQ 二维码/退出/刷新凭据（NeroNet 无账号密码接口），下块 ptlogin 空间二维码与账号密码（密码不保存），凭据写给 private_companion；宿主侧 qr-sync/watchdog/run.sh 不变。
+desc: QQ 登录与 QQ 空间登录分开（扫码/空间账号密码，页面在插件管理里打开）。
 help: |
   在 AstrBot 插件管理打开本插件页面，两块分开：
   - QQ 登录：未登录时点「登录」出码，手机 QQ 扫码（勾选下次登录无需手机确认）；已登录可退出或刷新凭据
-  - QQ 空间登录：点「获取空间二维码」，机器人 QQ 扫码确认，凭据自动写给陪伴插件
+  - QQ 空间登录：点「获取空间二维码」扫码，或填账号密码（先获取验证码，密码不保存），凭据自动写给陪伴插件
   - 等待扫码时页面每 3 秒自动刷新状态
 category: 工具
 tags:
