@@ -24,7 +24,8 @@ button.danger{background:#b3382e;border-color:#b3382e;color:#fff}
 }
 .card + .card{margin-top:16px}
 
-#qq-actions,#qz-actions{justify-content:center}
+#qq-actions,#qz-actions,.subactions{justify-content:center}
+.subactions{margin-top:10px}
 .pw[hidden],.row[hidden]{display:none}
 .pw{margin-top:20px;padding-top:16px;border-top:1px solid #dde5dc;display:flex;flex-direction:column;gap:8px}
 .pw input{appearance:none;border:1px solid #c9d6c9;border-radius:10px;padding:9px 12px;font-size:14px;background:#fff;color:#223026;width:100%}

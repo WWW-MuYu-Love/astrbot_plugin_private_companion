@@ -9,7 +9,7 @@
   const escapeHTML = (value) => String(value ?? "").replace(/[&<>\"']/g,
     (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const state = {info: null, busy: false, action: "", error: "", confirmLogout: false, mode: ""};
-  const qz = {info: null, busy: false, qr: "", qrAt: 0, mode: ""};
+  const qz = {info: null, busy: false, qr: "", qrAt: 0, mode: "", confirmLogout: false, action: ""};
   let bridge = null;
   let pollTimer = null;
   let qzTimer = null;
@@ -102,19 +102,14 @@
     $("qq-qr-btn").textContent = busy && state.action === "refresh" ? "正在出码…" : "二维码";
     $("qq-relogin-btn").disabled = busy;
     const dis = busy ? "disabled" : "";
-    let actions = "";
-    if (!info || info.ready) {
-      actions += `<button type="button" data-action="reload" ${dis}>重新读取状态</button>`;
-    }
-    if (info && info.ready) {
-      actions += `<button type="button" data-action="credentials" ${dis}>${busy && state.action === "credentials" ? "正在刷新…" : "刷新凭据"}</button>`;
-      actions += state.confirmLogout
-        ? `<button class="danger" type="button" data-action="logout-confirm" ${dis}>${busy ? "正在退出…" : "确认退出，空间会断开"}</button>`
-          + `<button type="button" data-action="logout-cancel" ${dis}>取消</button>`
-        : `<button type="button" data-action="logout" ${dis}>退出登录</button>`;
-    }
+    const readyDis = busy || !(info && info.ready) ? "disabled" : "";
+    let actions = `<button type="button" data-action="reload" ${dis}>重新获取</button>`;
+    actions += `<button type="button" data-action="credentials" ${readyDis}>${busy && state.action === "credentials" ? "正在刷新…" : "刷新凭据"}</button>`;
+    actions += state.confirmLogout
+      ? `<button class="danger" type="button" data-action="logout-confirm" ${dis}>${busy ? "正在退出…" : "确认退出，空间会断开"}</button>`
+        + `<button type="button" data-action="logout-cancel" ${dis}>取消</button>`
+      : `<button type="button" data-action="logout" ${readyDis}>退出登录</button>`;
     $("actions").innerHTML = actions;
-    $("actions").hidden = !actions;
   }
 
   async function load() {
@@ -210,9 +205,9 @@
       body = `<p class="hint">${st === "scanned" ? "已扫码，在手机上确认登录。" : "用机器人 QQ 扫码登录空间。"}</p>`
         + (qz.qr ? `<p class="qr"><img alt="QQ 空间登录二维码" src="${qz.qr}" width="220" height="220"></p>`
           + (qz.qrAt ? `<p class="qr-at">二维码生成于 ${escapeHTML(clock(qz.qrAt))}，过期点「刷新二维码」。</p>` : "") : "");
-    } else if (st === "success") {
+    } else if (st === "success" || st === "logged_in" || info?.credential_ready) {
       body = `<p class="hint">空间已登录${info.uin_masked ? `（${escapeHTML(info.uin_masked)}）` : ""}，凭据已写给陪伴。`
-        + (info.feed_ok ? "动态接口验证通过。" : "动态接口还没验证通过，稍后在陪伴页点重新读取。") + `</p>`;
+        + (info.feed_ok ? "动态接口验证通过。" : "刷新页面仍保持登录。") + `</p>`;
     } else if (st === "expired") {
       body = `<p class="hint">二维码过期了，点「二维码」重新出码。</p>`;
     } else if (st === "failed") {
@@ -224,11 +219,19 @@
       body = `<p class="hint">空间还没登录，点「二维码」扫码。</p>`;
     }
     $("qz-body").innerHTML = body;
-    const qzLoggedIn = st === "success" || Boolean(info?.credential_ready);
+    const qzLoggedIn = st === "success" || st === "logged_in" || Boolean(info?.credential_ready);
     $("qz-pw").hidden = qz.mode === "qr" || (qzLoggedIn && qz.mode !== "pw");
     $("qz-card").setAttribute("aria-busy", String(qz.busy));
     $("qz-qr-btn").disabled = qz.busy;
-    $("qz-qr-btn").textContent = qz.busy ? "正在出码…" : "二维码";
+    $("qz-qr-btn").textContent = qz.busy && qz.action === "qr" ? "正在出码…" : "二维码";
+    $("qz-pw-login").disabled = qz.busy;
+    $("qz-relogin-btn").disabled = qz.busy;
+    $("qz-reget-btn").disabled = qz.busy;
+    $("qz-cred-btn").disabled = qz.busy;
+    $("qz-cred-btn").textContent = qz.busy && qz.action === "credentials" ? "正在刷新…" : "刷新凭据";
+    $("qz-logout-btn").disabled = qz.busy || !qzLoggedIn;
+    $("qz-logout-btn").textContent = qz.confirmLogout ? "确认退出空间" : "退出登录";
+    $("qz-logout-btn").classList.toggle("danger", qz.confirmLogout);
   }
   function scheduleQzonePoll() {
     if (qzTimer) { clearTimeout(qzTimer); qzTimer = null; }
@@ -251,11 +254,11 @@
     scheduleQzonePoll();
   }
   async function startQzone() {
-    qz.busy = true;
+    qz.busy = true; qz.action = "qr";
     qzNotice("");
     paintQzone();
     const result = await fetchApi("POST", "qzone-start", {});
-    qz.busy = false;
+    qz.busy = false; qz.action = "";
     if (!result.ok) {
       qzNotice(result.error?.message || "空间二维码没拿到，稍后再试。", true);
       paintQzone();
@@ -399,13 +402,39 @@
     qz.mode = "pw"; paintQzone(); $("qz-uin").focus();
   });
 
+  $("qz-reget-btn").addEventListener("click", async () => {
+    qz.confirmLogout = false;
+    await pollQzone();
+    qzNotice(qz.info?.credential_ready ? "空间已登录，状态已重新获取。" : "状态已重新获取。");
+  });
+  $("qz-cred-btn").addEventListener("click", async () => {
+    qz.confirmLogout = false; qz.busy = true; qz.action = "credentials"; paintQzone();
+    const result = await fetchApi("POST", "qzone-refresh-credentials", {});
+    qz.busy = false; qz.action = "";
+    if (!result.ok) { qzNotice(result.error?.message || "刷新凭据没完成。", true); paintQzone(); return; }
+    qz.info = {...qz.info, ...result.data, credential_ready: true};
+    qz.mode = ""; paintQzone();
+    qzNotice("空间凭据已刷新。");
+    void load();
+  });
+  $("qz-logout-btn").addEventListener("click", async () => {
+    if (!qz.confirmLogout) { qz.confirmLogout = true; paintQzone(); return; }
+    qz.confirmLogout = false; qz.busy = true; qz.action = "logout"; paintQzone();
+    const result = await fetchApi("POST", "qzone-logout", {});
+    qz.busy = false; qz.action = "";
+    if (!result.ok) { qzNotice(result.error?.message || "退出没完成。", true); paintQzone(); return; }
+    qz.info = {state: "idle", credential_ready: false};
+    qz.qr = ""; qz.mode = "pw"; paintQzone();
+    qzNotice("已退出 QQ空间，凭据已清除。QQ 本体不受影响。");
+  });
+
   $("actions").addEventListener("click", (event) => {
     const button = event.target.closest("[data-action]");
     if (!button || button.disabled) return;
     const action = button.dataset.action;
     if (action === "login" && !state.busy) void refreshQr("login");
     else if (action === "refresh" && !state.busy) void refreshQr("refresh");
-    else if (action === "reload" && !state.busy) void load();
+    else if (action === "reload" && !state.busy) { if (state.info?.waiting) { state.mode = "qr"; paint(); void refreshQr("refresh"); } else void load(); }
     else if (action === "credentials" && !state.busy) void refreshCredentials();
     else if (action === "logout") { state.confirmLogout = true; paint(); }
     else if (action === "logout-cancel") { state.confirmLogout = false; paint(); }

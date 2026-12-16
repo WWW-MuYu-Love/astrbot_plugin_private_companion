@@ -143,6 +143,11 @@ class NeroNetLoginPlugin(Star):
              ["POST"], "QQ Zone ptlogin account/password login (password not stored)"),
             (PREFIX + "/qq-password-login", self.api_qq_password_login,
              ["POST"], "QQ account/password login (NeroNet has no such API)"),
+            (PREFIX + "/qzone-refresh-credentials",
+             self.api_qzone_refresh_credentials, ["POST"],
+             "Refresh QQ Zone credentials (protected login kept)"),
+            (PREFIX + "/qzone-logout", self.api_qzone_logout, ["POST"],
+             "Clear QQ Zone credentials (log out of QZone only)"),
         )
         for route, handler, methods, description in routes:
             register_api(route, handler, methods, description)
@@ -150,6 +155,8 @@ class NeroNetLoginPlugin(Star):
 
     async def _startup_refresh_credentials(self) -> None:
         await asyncio.sleep(15)
+        if (self.data_root / "qzone-logout.marker").is_file():
+            return
         if self._qzone_credential_protected():
             logger.info("[NeroNetLogin] 空间扫码凭据有效期内，跳过启动自动刷新")
             return
@@ -316,6 +323,8 @@ class NeroNetLoginPlugin(Star):
             result["credential_source"] = str(record.get("source") or "")
             if self._qzone_credential_protected(record):
                 stale = False
+            if (self.data_root / "qzone-logout.marker").is_file():
+                stale = False
             if result.get("ready") and stale:
                 # 页面 3 秒轮询，不能每次都打 OneBot：失败后 15 秒再试。
                 if time.time() - self._cred_last_attempt >= 15:
@@ -442,6 +451,15 @@ class NeroNetLoginPlugin(Star):
                             fields[k] = v
 
     async def _fetch_credentials(self) -> dict[str, Any]:
+        record = self._credential_record()
+        if self._qzone_credential_protected(record):
+            # 手动点 QQ「刷新凭据」也不能覆盖空间扫码/密码凭据，
+            # OneBot 网页凭据过期时覆盖回去空间就又断了。
+            return {"requested": True, "credential_ready": True,
+                    "uin_masked": str(record.get("uin_masked") or ""),
+                    "fields": record.get("fields") or [],
+                    "source": str(record.get("source") or ""),
+                    "protected": True}
         clients = self._onebot_clients()
         if not clients:
             raise _Denied("neronet_credentials_unavailable", "没有可用的 OneBot 连接")
@@ -497,6 +515,7 @@ class NeroNetLoginPlugin(Star):
                   "fields": sorted(fields), "fetched_at": int(time.time()),
                   "source": source, "cookie": cookie_text}
         def _save():
+            (self.data_root / "qzone-logout.marker").unlink(missing_ok=True)
             target = self.data_root / "qzone-credential.json"
             target.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
             os.chmod(target, 0o600)
@@ -588,19 +607,31 @@ class NeroNetLoginPlugin(Star):
         raise _Denied("qzone_qr_failed",
                       f"空间二维码没拿到：{last_error}")
 
+    def _qzone_credential_state(self) -> dict[str, Any]:
+        record = self._credential_record()
+        if not record or (self.data_root / "qzone-logout.marker").is_file():
+            return {"state": "idle", "credential_ready": False,
+                    "credential_source": "", "uin_masked": ""}
+        return {"state": "logged_in", "credential_ready": True,
+                "credential_source": str(record.get("source") or ""),
+                "uin_masked": str(record.get("uin_masked") or ""),
+                "fetched_at": record.get("fetched_at")}
+
     def _poll_qzone_login(self) -> dict[str, Any]:
         session = self._qzone_session
         if not session:
-            record = self._credential_record()
-            return {"state": "idle",
-                    "credential_ready": bool(record),
-                    "credential_source": str(record.get("source") or ""),
-                    "uin_masked": str(record.get("uin_masked") or "")}
+            return self._qzone_credential_state()
         if session.get("result"):
-            return dict(session["result"])
+            result = dict(session["result"])
+            result.pop("fields", None)
+            result.setdefault("credential_ready", True)
+            return result
         if time.time() - session["created"] > QZONE_QR_TTL:
             session["state"] = "expired"
-            return {"state": "expired"}
+            # 旧二维码会话过期不能盖掉已登录凭据（密码登录成功后
+            # 刷新页面曾误显二维码过期）：有凭据就报已登录。
+            cred = self._qzone_credential_state()
+            return cred if cred["credential_ready"] else {"state": "expired"}
         if time.time() - session["last_poll"] < 1.5:
             return {"state": session["state"]}
         session["last_poll"] = time.time()
@@ -633,6 +664,9 @@ class NeroNetLoginPlugin(Star):
         else:
             session["state"] = "failed"
             logger.warning("[NeroNetLogin] 空间扫码返回 code=%s", code)
+            cred = self._qzone_credential_state()
+            if cred["credential_ready"]:
+                return cred
         return {"state": session["state"]}
 
     def _finish_qzone_login(self, session, redirect_url):
@@ -948,6 +982,7 @@ class NeroNetLoginPlugin(Star):
                         fields, "qzone-password")
                     result.update(info)
                     self._qzone_pw_session = None
+                    self._qzone_session = None
                 return _ok(result)
         except _Denied as error:
             return _failed(error.code, error.reason)
@@ -978,11 +1013,60 @@ class NeroNetLoginPlugin(Star):
             async with self._qzone_lock:
                 result = await asyncio.to_thread(self._poll_qzone_login)
                 fields = result.pop("fields", None)
-                if result.get("state") == "success" and fields:
+                if result.get("state") == "success" and isinstance(fields, dict):
                     info = await self._store_credentials(fields, "qzone-qr")
                     result.update(info)
                     if self._qzone_session:
-                        self._qzone_session["result"] = dict(result)
+                        cached = dict(result); cached.pop("fields", None)
+                        self._qzone_session["result"] = cached
                 return _ok(result)
+        except _Denied as error:
+            return _failed(error.code, error.reason)
+
+
+    async def api_qzone_refresh_credentials(self) -> dict[str, Any]:
+        try:
+            self._require_operator()
+            record = self._credential_record()
+            if self._qzone_credential_protected(record):
+                # 空间扫码/密码凭据保护期内不被 OneBot 覆盖，
+                # 只把现有凭据重新同步给陪伴并续期。
+                fields = {}
+                for part in str(record.get("cookie") or "").split(";"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        fields[k.strip()] = v.strip()
+                info = await self._store_credentials(
+                    fields, str(record.get("source") or "qzone-qr"))
+                info["state"] = "logged_in"
+                return _ok(info)
+            info = await self._fetch_credentials()
+            info["state"] = "logged_in"
+            return _ok(info)
+        except _Denied as error:
+            return _failed(error.code, error.reason)
+        except Exception:
+            logger.warning("[NeroNetLogin] 空间刷新凭据失败", exc_info=True)
+            return _failed("qzone_credentials_failed",
+                           "空间刷新凭据没完成，稍后再试")
+
+    async def api_qzone_logout(self) -> dict[str, Any]:
+        try:
+            self._require_operator()
+            def _clear():
+                (self.data_root / "qzone-credential.json").unlink(
+                    missing_ok=True)
+                companion_dir = (self.data_root.parent
+                                 / "astrbot_plugin_private_companion")
+                (companion_dir / "qzone_cookie.txt").unlink(missing_ok=True)
+                # 标记防 QQ 已登录时自动刷新把空间凭据又取回来；
+                # 下次空间登录/手动刷新凭据时清除。
+                (self.data_root / "qzone-logout.marker").write_text(
+                    str(int(time.time())), encoding="utf-8")
+            await asyncio.to_thread(_clear)
+            self._qzone_session = None
+            self._qzone_pw_session = None
+            logger.info("[NeroNetLogin] QQ空间凭据已清除（退出空间）")
+            return _ok({"state": "idle", "credential_ready": False})
         except _Denied as error:
             return _failed(error.code, error.reason)

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <title>QQ 登录</title>
-<link rel="stylesheet" href="./style.css?v=20261217-password10">
+<link rel="stylesheet" href="./style.css?v=20261217-password11">
 </head>
 <body>
 <main class="card" aria-busy="true" id="card">
@@ -30,7 +30,7 @@
     <button type="button" id="qq-qr-btn">二维码</button>
     <button type="button" id="qq-relogin-btn">重新登录</button>
   </div>
-  <div class="row" id="actions" hidden></div>
+  <div class="row subactions" id="actions"></div>
 </main>
 <main class="card" aria-busy="true" id="qz-card">
   <h1>QQ空间</h1>
@@ -54,8 +54,13 @@
     <button type="button" id="qz-qr-btn">二维码</button>
     <button type="button" id="qz-relogin-btn">重新登录</button>
   </div>
+  <div class="row subactions" id="qz-subactions">
+    <button type="button" id="qz-reget-btn">重新获取</button>
+    <button type="button" id="qz-cred-btn">刷新凭据</button>
+    <button type="button" id="qz-logout-btn">退出登录</button>
+  </div>
 </main>
 <script src="/api/plugin/page/bridge-sdk.js" defer></script>
-<script src="./app.js?v=20261217-password10" defer></script>
+<script src="./app.js?v=20261217-password11" defer></script>
 </body>
 </html>
