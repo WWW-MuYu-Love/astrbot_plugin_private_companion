@@ -39,7 +39,8 @@
     let current = response;
     for (let i = 0; i < 4; i++) {
       if (current?.status === "error") {
-        const error = new Error(current.reason || current.message || "请求未完成");
+        const raw = current.reason || current.message || "";
+        const error = new Error(/[\u4e00-\u9fff]/.test(raw) ? raw : "请求没完成，稍后再试。");
         error.code = current.data?.code || current.message || "";
         throw error;
       }
@@ -76,10 +77,7 @@
     } else if (!info) {
       body = `<p class="hint" role="status">正在读取 NeroNet 登录状态…</p>`;
     } else if (info.ready) {
-      body = `<p class="hint">个人 QQ 已登录。`
-        + (info.credential_ready
-          ? ((info.credential_source === "qzone-qr" || info.credential_source === "qzone-password") ? "空间凭据来自下方登录。" : "空间凭据已就绪。")
-          : "空间凭据还没就绪，可在下方扫码登录空间。") + `</p>`;
+      body = `<p class="hint">个人 QQ 已登录。</p>`;
     } else if (!info.reachable) {
       body = `<p class="hint">NeroNet 状态暂时读不到，正在自动重试…</p>`;
     } else if (info.waiting) {

@@ -32,7 +32,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api.web import request
 
 PLUGIN_NAME = "astrbot_plugin_neronet_login"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 PREFIX = f"/{PLUGIN_NAME}"
 # 刷新凭据本插件自己经 OneBot 取（get_cookies/get_credentials），
 # 存本插件数据目录，并同步一份 qzone_cookie.txt 到 companion 数据目录，
@@ -55,10 +55,21 @@ QZONE_CRED_PROTECT_SECONDS = 24 * 3600
 QZONE_CRED_SOURCES = {"qzone-qr", "qzone-password"}
 # ptlogin 账号密码的 RSA 公钥（模数/e=3，网页登录固定值）。
 QZONE_RSA_MODULUS = int(
-    "F20CE00BAE5361F8FA3AE9CEFA495362FF7DA1BA628F64A347F0A8C012BF0B254"
-    "A30CD92ABFFE7A6EE0DC424CB6166F8819EFA5BCCB20EDFB4AD02E412CCF579B"
-    "1CA711D55B8B0B3AEB60153D5E0693A2A86F3167D7847A0CB8B00004716A9095"
-    "D9BADC977CBB804DBDCBA6029A9710869A453F27DFDDF83C016D928B3CBF4C7", 16)
+    "E9A815AB9D6E86ABBF33A4AC64E9196D5BE44A09BD0ED6AE052914E1A865AC8331"
+    "FED863DE8EA697E9A7F63329E5E23CDA09C72570F46775B7E39EA9670086F847D3"
+    "C9C51963B131409B1E04265D9747419C635404CA651BBCBC87F99B8008F7F5824"
+    "653E3658BE4BA73E4480156B390BB73BC1F8B33578E7A4E12440E9396F2552C1A"
+    "FF1C92E797EBACDC37C109AB7BCE2367A19C56A033EE04534723CC2558CB27368"
+    "F5B9D32C04D12DBD86BBD68B1D99B7C349A8453EA75D1B2E94491AB30ACF6C46A"
+    "36A75B721B312BEDF4E7AAD21E54E9BCBDF8144C79B6E3C05EB4A1547750D224C"
+    "0085D80E6DA3907C3D945051C13C7C1DCEFD6520EE8379C4F5231ED", 16)
+QZONE_RSA_EXPONENT = 65537
+QZONE_JS_VER = "26111016"
+QZONE_LOGIN_PAGE = ("https://ui.ptlogin2.qq.com/cgi-bin/login?daid=5"
+                    "&target=self&style=40&mibao_css=m_qzone"
+                    "&appid=549000912&enable_qlogin=0&no_verifyimg=1"
+                    "&s_url=https%3A%2F%2Fuser.qzone.qq.com%2F"
+                    "&f_url=loginerroralert")
 
 
 def _ok(data: Any) -> dict[str, Any]:
@@ -66,9 +77,9 @@ def _ok(data: Any) -> dict[str, Any]:
 
 
 def _failed(code: str, reason: str) -> dict[str, Any]:
-    # 页面桥只转发 message，机器码放 message、中文原因放 reason，
-    # 与旧入口的 outcome_response 同口径。
-    return {"status": "error", "message": code, "reason": reason,
+    # 页面桥只转发 message，message 必须放中文原因（机器码只进 data.code），
+    # 不然页面直接把英文机器码显示出来。
+    return {"status": "error", "message": reason, "reason": reason,
             "data": {"code": code}}
 
 
@@ -731,20 +742,25 @@ class NeroNetLoginPlugin(Star):
     @classmethod
     def _qzone_encrypt_password(cls, password: str, salt: bytes,
                                 vcode: str) -> str:
-        # ptlogin getEncryption：md5→RSA(e=3,PKCS#1 v1.5)→TEA→base64 变体。
+        # ptlogin getEncryption（现行 c_login_2.js）：先 TEA 后 RSA。
+        # TEA 明文 = md5(密码)原始字节 + salt + 验证码长度(2字节) + 验证码大写，
+        # TEA 密钥 = md5(md5(密码)原始字节 + salt)；
+        # RSA 明文 = TEA 密文长度(2字节) + TEA 密文，PKCS#1 v1.5，e=65537。
         h1 = hashlib.md5(password.encode("utf-8")).digest()
         s2 = hashlib.md5(h1 + salt).digest()
+        vcode_bytes = (vcode or "").upper().encode("utf-8")
+        plain = h1 + salt + len(vcode_bytes).to_bytes(2, "big") + vcode_bytes
+        tea = cls._tx_tea_encrypt(plain, s2)
+        rsa_plain = len(tea).to_bytes(2, "big") + tea
         size = (QZONE_RSA_MODULUS.bit_length() + 7) // 8
         padding = bytearray()
-        while len(padding) < size - len(h1) - 3:
+        while len(padding) < size - len(rsa_plain) - 3:
             padding += bytes(b for b in secrets.token_bytes(64) if b)
-        em = b"\x00\x02" + bytes(padding[:size - len(h1) - 3]) + b"\x00" + h1
-        rsa = pow(int.from_bytes(em, "big"), 3, QZONE_RSA_MODULUS) \
-            .to_bytes(size, "big")
-        vcode_bytes = (vcode or "").upper().encode("utf-8")
-        plain = (len(rsa).to_bytes(2, "big") + rsa + salt
-                 + len(vcode_bytes).to_bytes(2, "big") + vcode_bytes)
-        encoded = base64.b64encode(cls._tx_tea_encrypt(plain, s2)).decode()
+        em = (b"\x00\x02" + bytes(padding[:size - len(rsa_plain) - 3])
+              + b"\x00" + rsa_plain)
+        rsa = pow(int.from_bytes(em, "big"), QZONE_RSA_EXPONENT,
+                  QZONE_RSA_MODULUS).to_bytes(size, "big")
+        encoded = base64.b64encode(rsa).decode()
         return encoded.translate(str.maketrans({"/": "-", "+": "*", "=": "_"}))
 
     async def _request_json(self) -> dict[str, Any]:
@@ -761,19 +777,28 @@ class NeroNetLoginPlugin(Star):
         return uin if uin.isdigit() and 5 <= len(uin) <= 12 else ""
 
     def _qzone_password_start(self, uin: str) -> dict[str, Any]:
-        params = {
-            "regmaster": "", "pt_tea": "2", "pt_vcode": "1", "uin": uin,
-            "appid": QZONE_APPID, "js_ver": "24020516", "js_type": "1",
-            "login_sig": "", "u1": "https://user.qzone.qq.com/",
-            "r": f"{time.time() % 1:.6f}", "pt_uistyle": "40",
-            "daid": QZONE_DAID}
-        url = ("https://ssl.ptlogin2.qq.com/check?"
-               + urllib.parse.urlencode(params))
         last_error = None
         for proxy in self._qzone_proxy_candidates():
             opener, jar = self._qzone_opener(proxy)
             try:
-                text = self._qzone_get(opener, url).decode("utf-8", "replace")
+                # 先访登录页拿 pt_login_sig，check/login 都要带 login_sig。
+                self._qzone_get(opener, QZONE_LOGIN_PAGE,
+                                referer="https://qzone.qq.com/")
+                login_sig = next((c.value for c in jar
+                                  if c.name == "pt_login_sig"), "")
+                params = {
+                    "regmaster": "", "pt_tea": "2", "pt_vcode": "1",
+                    "uin": uin, "appid": QZONE_APPID,
+                    "js_ver": QZONE_JS_VER, "js_type": "1",
+                    "login_sig": login_sig,
+                    "u1": "https://user.qzone.qq.com/",
+                    "r": f"{time.time() % 1:.6f}", "pt_uistyle": "40",
+                    "daid": QZONE_DAID, "pt_3rd_aid": "0"}
+                url = ("https://ssl.ptlogin2.qq.com/check?"
+                       + urllib.parse.urlencode(params))
+                text = self._qzone_get(
+                    opener, url, referer=QZONE_LOGIN_PAGE).decode(
+                        "utf-8", "replace")
             except Exception as error:
                 last_error = error
                 continue
@@ -781,24 +806,35 @@ class NeroNetLoginPlugin(Star):
             if len(parts) < 4:
                 last_error = ValueError("ptlogin check 返回异常")
                 continue
-            code, vcode, salt_raw, cap_cd = parts[0], parts[1], parts[2], parts[3]
+            # ptui_checkVC(ret, code/cap_cd, salt, verifysession,
+            #              isRandSalt, ptdrvs, sessionID)
+            code = parts[0]
             if code == "2":
                 raise _Denied("qzone_account_invalid",
-                              "这个账号 ptlogin 不认（不存在或状态异常），换扫码试试")
-            session = {"opener": opener, "jar": jar, "uin": uin,
-                       "salt": self._ptlogin_salt(salt_raw),
-                       "verifycode": vcode, "cap_cd": cap_cd,
-                       "need_captcha": code == "1",
-                       "created": time.time(), "state": "waiting",
-                       "result": None}
+                              "这个账号不存在或状态异常，换扫码试试")
+            need_captcha = code == "1"
+            session = {
+                "opener": opener, "jar": jar, "uin": uin,
+                "salt": self._ptlogin_salt(parts[2]),
+                "verifycode": "" if need_captcha else parts[1],
+                "cap_cd": parts[1] if need_captcha else "",
+                "verifysession": parts[3] if len(parts) > 3 else "",
+                "randsalt": parts[4] if len(parts) > 4 else "0",
+                "ptdrvs": parts[5] if len(parts) > 5 else "",
+                "sid": parts[6] if len(parts) > 6 else "",
+                "login_sig": login_sig,
+                "need_captcha": need_captcha,
+                "created": time.time(), "state": "waiting", "result": None}
             captcha = ""
-            if session["need_captcha"]:
+            if need_captcha:
                 cap_url = ("https://ssl.captcha.qq.com/getimage?"
                            + urllib.parse.urlencode({
                                "aid": QZONE_APPID, "uin": uin,
-                               "cap_cd": cap_cd, "r": f"{time.time() % 1:.6f}"}))
+                               "cap_cd": session["cap_cd"],
+                               "r": f"{time.time() % 1:.6f}"}))
                 try:
-                    image = self._qzone_get(opener, cap_url)
+                    image = self._qzone_get(opener, cap_url,
+                                            referer=QZONE_LOGIN_PAGE)
                 except Exception:
                     image = b""
                 if image.startswith(b"\xff\xd8") or image.startswith(b"\x89PNG"):
@@ -809,11 +845,10 @@ class NeroNetLoginPlugin(Star):
             self._qzone_pw_session = session
             logger.info("[NeroNetLogin] 空间账号密码 check code=%s captcha=%s",
                         code, bool(captcha))
-            return {"need_captcha": session["need_captcha"],
-                    "captcha": captcha,
-                    "captcha_slider": bool(session["need_captcha"] and not captcha)}
+            return {"need_captcha": need_captcha, "captcha": captcha,
+                    "captcha_slider": bool(need_captcha and not captcha)}
         raise _Denied("qzone_password_check_failed",
-                      f"空间登录检查没通：{last_error}")
+                      "空间登录检查没通，网络异常，稍后再试或换扫码")
 
     def _qzone_password_login(self, uin: str, password: str,
                               captcha: str) -> dict[str, Any]:
@@ -829,24 +864,33 @@ class NeroNetLoginPlugin(Star):
         jar_cookies = {c.name: c.value for c in session["jar"] if c.value}
         params = {
             "u": uin, "p": encrypted, "verifycode": vcode,
-            "pt_vcode_v1": "1" if session["need_captcha"] else "0",
-            "pt_verifysession_v1": jar_cookies.get("verifysession")
+            # 图片验证码走旧通道 pt_vcode_v1=0（滑块才是 1）。
+            "pt_vcode_v1": "0",
+            "pt_verifysession_v1": session.get("verifysession")
+            or jar_cookies.get("verifysession")
             or jar_cookies.get("ptvfsession") or "",
+            "pt_randsalt": session.get("randsalt") or "0",
             "aid": QZONE_APPID, "daid": QZONE_DAID,
             "u1": "https://user.qzone.qq.com/", "ptredirect": "0",
             "h": "1", "t": "1", "g": "1", "from_ui": "1",
-            "ptlang": "2052", "js_ver": "24020516", "js_type": "1",
-            "login_sig": "", "pt_uistyle": "40",
-            "action": f"0-0-{int(time.time() * 1000)}",
-            "mibao_css": "m_qzone", "pt_qzone_sig": "1"}
+            "ptlang": "2052", "js_ver": QZONE_JS_VER, "js_type": "1",
+            "login_sig": session.get("login_sig") or "",
+            "pt_uistyle": "40",
+            "action": f"2-6-{int(time.time() * 1000)}",
+            "mibao_css": "m_qzone"}
+        if session.get("ptdrvs"):
+            params["ptdrvs"] = session["ptdrvs"]
+        if session.get("sid"):
+            params["sid"] = session["sid"]
         url = ("https://ssl.ptlogin2.qq.com/login?"
                + urllib.parse.urlencode(params))
         try:
-            text = self._qzone_get(session["opener"], url).decode(
-                "utf-8", "replace")
-        except Exception as error:
+            text = self._qzone_get(session["opener"], url,
+                                   referer=QZONE_LOGIN_PAGE).decode(
+                                       "utf-8", "replace")
+        except Exception:
             raise _Denied("qzone_password_login_failed",
-                          f"空间登录请求没通：{error}")
+                          "空间登录请求没通，网络异常，稍后再试或换扫码")
         parts = self._ptlogin_parts(text)
         code = parts[0] if parts else ""
         if code == "0" and len(parts) > 2 and parts[2]:
@@ -856,13 +900,16 @@ class NeroNetLoginPlugin(Star):
             return result
         message = re.sub(r"<[^>]+>", "", parts[4] if len(parts) > 4 else "") \
             .strip()[:120]
-        logger.warning("[NeroNetLogin] 空间账号密码登录失败 code=%s", code)
-        hints = {"3": "账号或密码不对", "4": "验证码不对，重新获取验证码",
-                 "7": "登录太频繁或要安全验证，换扫码登录",
+        logger.warning("[NeroNetLogin] 空间账号密码登录失败 code=%s 原因=%s",
+                       code, message)
+        hints = {"3": "账号或密码不对，请重新输入",
+                 "4": "验证码不对，重新获取验证码",
+                 "7": "登录输入有误或网络环境异常，重新获取验证码再试，不行换扫码",
                  "19": "账号要安全验证，换扫码登录",
                  "10009": "要滑块验证，换扫码登录"}
         raise _Denied("qzone_password_login_failed",
-                      message or hints.get(code, f"空间登录没成功（code={code}），换扫码试试"))
+                      message or hints.get(
+                          code, "空间登录没成功，换扫码试试"))
 
     async def api_qzone_password_start(self) -> dict[str, Any]:
         try:
