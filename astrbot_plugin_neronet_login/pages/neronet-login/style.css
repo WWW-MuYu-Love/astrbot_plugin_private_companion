@@ -22,3 +22,4 @@ button.danger{background:#b3382e;border-color:#b3382e;color:#fff}
   button{background:#242c27;border-color:#3a463d;color:#e6ede6}
   .notice{background:#22301f;color:#a8d5ae}.notice.error{background:#3a2222;color:#f0b3ad}
 }
+.card + .card{margin-top:16px}

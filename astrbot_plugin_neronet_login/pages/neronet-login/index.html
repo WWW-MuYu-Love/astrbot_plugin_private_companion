@@ -4,18 +4,25 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-<title>NeroNet 登录</title>
+<title>QQ扫码登录</title>
 <link rel="stylesheet" href="./style.css">
 </head>
 <body>
 <main class="card" aria-busy="true" id="card">
-  <h1>NeroNet 登录</h1>
-  <p class="sub">个人 QQ 扫码登录，QQ 空间通道走 OneBot。</p>
-  <div id="body"><p class="hint" role="status">正在读取 NeroNet 登录状态…</p></div>
+  <h1>QQ 登录</h1>
+  <p class="sub">机器人 QQ 扫码登录（NeroNet），管聊天收发。</p>
+  <div id="body"><p class="hint" role="status">正在读取 QQ 登录状态…</p></div>
   <p class="notice" id="notice" hidden></p>
   <div class="row" id="actions"></div>
 </main>
+<main class="card" aria-busy="true" id="qz-card">
+  <h1>QQ 空间登录</h1>
+  <p class="sub">空间单独扫码，凭据写给陪伴插件读动态、点赞、发说说。</p>
+  <div id="qz-body"><p class="hint" role="status">正在读取空间登录状态…</p></div>
+  <p class="notice" id="qz-notice" hidden></p>
+  <div class="row" id="qz-actions"></div>
+</main>
 <script src="/api/plugin/page/bridge-sdk.js" defer></script>
-<script src="./app.js?v=20261216-cred" defer></script>
+<script src="./app.js?v=20261217-qzone" defer></script>
 </body>
 </html>

@@ -9,8 +9,10 @@
   const escapeHTML = (value) => String(value ?? "").replace(/[&<>\"']/g,
     (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const state = {info: null, busy: false, action: "", error: "", confirmLogout: false};
+  const qz = {info: null, busy: false, qr: "", qrAt: 0};
   let bridge = null;
   let pollTimer = null;
+  let qzTimer = null;
 
   /* 未登录时轮询：二维码有效期约 1 分钟，宿主会自动换新码，
      页面必须跟上，不然显示的是过期旧码。已登录就停。 */
@@ -74,8 +76,10 @@
     } else if (!info) {
       body = `<p class="hint" role="status">正在读取 NeroNet 登录状态…</p>`;
     } else if (info.ready) {
-      body = `<p class="hint">个人 QQ 已登录，QQ 空间通道走 OneBot。`
-        + (info.credential_ready ? "凭据已就绪。" : "凭据正在自动刷新…") + `</p>`;
+      body = `<p class="hint">个人 QQ 已登录。`
+        + (info.credential_ready
+          ? (info.credential_source === "qzone-qr" ? "空间凭据来自下方扫码。" : "空间凭据已就绪。")
+          : "空间凭据还没就绪，可在下方扫码登录空间。") + `</p>`;
     } else if (!info.reachable) {
       body = `<p class="hint">NeroNet 状态暂时读不到，正在自动重试…</p>`;
     } else if (info.waiting) {
@@ -183,6 +187,82 @@
     await load();
   }
 
+  /* ---- QQ 空间扫码（与 QQ 登录分开） ---- */
+  function qzNotice(text, error = false) {
+    const el = $("qz-notice");
+    el.hidden = !text;
+    el.textContent = text || "";
+    el.classList.toggle("error", Boolean(error));
+  }
+  function paintQzone() {
+    const info = qz.info;
+    const st = info?.state || "idle";
+    let body = "";
+    if (st === "waiting" || st === "scanned") {
+      body = `<p class="hint">${st === "scanned" ? "已扫码，在手机上确认登录。" : "用机器人 QQ 扫码登录空间。"}</p>`
+        + (qz.qr ? `<p class="qr"><img alt="QQ 空间登录二维码" src="${qz.qr}" width="220" height="220"></p>`
+          + (qz.qrAt ? `<p class="qr-at">二维码生成于 ${escapeHTML(clock(qz.qrAt))}，过期点「刷新二维码」。</p>` : "") : "");
+    } else if (st === "success") {
+      body = `<p class="hint">空间已登录${info.uin_masked ? `（${escapeHTML(info.uin_masked)}）` : ""}，凭据已写给陪伴。`
+        + (info.feed_ok ? "动态接口验证通过。" : "动态接口还没验证通过，稍后在陪伴页点重新读取。") + `</p>`;
+    } else if (st === "expired") {
+      body = `<p class="hint">二维码过期了，点「获取空间二维码」重新出码。</p>`;
+    } else if (st === "failed") {
+      body = `<p class="hint">空间扫码没成功，重新出码再试。</p>`;
+    } else if (info?.credential_ready) {
+      body = `<p class="hint">空间凭据已就绪${info.uin_masked ? `（${escapeHTML(info.uin_masked)}）` : ""}`
+        + (info.credential_source === "qzone-qr" ? "，来自空间扫码。" : "，来自 OneBot。失效时在这里扫码重登。") + `</p>`;
+    } else {
+      body = `<p class="hint">空间还没登录，点「获取空间二维码」扫码。</p>`;
+    }
+    $("qz-body").innerHTML = body;
+    $("qz-card").setAttribute("aria-busy", String(qz.busy));
+    const dis = qz.busy ? "disabled" : "";
+    $("qz-actions").innerHTML =
+      `<button class="primary" type="button" data-qz="start" ${dis}>${qz.busy ? "正在出码…" : (st === "waiting" || st === "scanned" ? "刷新二维码" : "获取空间二维码")}</button>`;
+  }
+  function scheduleQzonePoll() {
+    if (qzTimer) { clearTimeout(qzTimer); qzTimer = null; }
+    const st = qz.info?.state;
+    if (st === "waiting" || st === "scanned") {
+      qzTimer = setTimeout(() => { void pollQzone(); }, 3000);
+    }
+  }
+  async function pollQzone() {
+    const result = await fetchApi("GET", "qzone-status");
+    if (result.ok) {
+      qz.info = result.data;
+      if (result.data?.state === "success") {
+        qz.qr = "";
+        qzNotice("空间登录成功，凭据已刷新。");
+        void load();
+      }
+    }
+    paintQzone();
+    scheduleQzonePoll();
+  }
+  async function startQzone() {
+    qz.busy = true;
+    qzNotice("");
+    paintQzone();
+    const result = await fetchApi("POST", "qzone-start", {});
+    qz.busy = false;
+    if (!result.ok) {
+      qzNotice(result.error?.message || "空间二维码没拿到，稍后再试。", true);
+      paintQzone();
+      return;
+    }
+    qz.info = result.data;
+    qz.qr = result.data?.qr || "";
+    qz.qrAt = result.data?.qr_at || 0;
+    paintQzone();
+    scheduleQzonePoll();
+  }
+  $("qz-actions").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-qz]");
+    if (button && !button.disabled && !qz.busy) void startQzone();
+  });
+
   $("actions").addEventListener("click", (event) => {
     const button = event.target.closest("[data-action]");
     if (!button || button.disabled) return;
@@ -228,7 +308,9 @@
       if (!bridge) throw new Error("AstrBot 页面桥未加载，请从已登录的插件管理页面打开本页。");
       await bridge.ready();
       paint();
+      paintQzone();
       await load();
+      await pollQzone();
     } catch (error) {
       state.error = error?.message || "页面初始化失败。";
       paint();

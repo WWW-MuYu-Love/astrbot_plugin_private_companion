@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.cookiejar
 import inspect
 import json
 import os
+import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -27,13 +30,26 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api.web import request
 
 PLUGIN_NAME = "astrbot_plugin_neronet_login"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 PREFIX = f"/{PLUGIN_NAME}"
 # 刷新凭据本插件自己经 OneBot 取（get_cookies/get_credentials），
 # 存本插件数据目录，并同步一份 qzone_cookie.txt 到 companion 数据目录，
 # 让上游 companion 的手动 Cookie 路径能读到。不依赖 companion 路由。
 COOKIE_DOMAINS = ("user.qzone.qq.com", "qzone.qq.com", "qq.com", "")
 ONEBOT_NAMES = {"aiocqhttp", "onebot", "onebot_v11"}
+# QQ 空间扫码走 ptlogin 网页二维码（与 NeroNet 的 QQ 客户端扫码分开）：
+# 扫码成功后 check_sig 下发 p_skey/pt4_token，写给 companion 手动
+# Cookie 路径（qzone_cookie.txt，陪伴优先读它）。appid/daid 是空间
+# 网页登录的固定值；网络先直连，失败再试配置/环境/本地 7890 代理
+# （容器里是 mihomo 旁路，手机同机部署是 FlClash，旧环境都保留）。
+QZONE_APPID = "549000912"
+QZONE_DAID = "5"
+QZONE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
+QZONE_QR_TTL = 180
+# 空间扫码凭据在有效期内不被 OneBot 自动刷新覆盖（OneBot 那套网页
+# 凭据过期时正是靠空间扫码救回来，覆盖回去等于白扫）。
+QZONE_CRED_PROTECT_SECONDS = 24 * 3600
 
 
 def _ok(data: Any) -> dict[str, Any]:
@@ -57,7 +73,7 @@ class _Denied(Exception):
 @register(
     PLUGIN_NAME,
     "WWW-MuYu-Love",
-    "NeroNet 个人 QQ 扫码登录入口：二维码、登录/刷新、退出、刷新凭据。",
+    "QQ 与 QQ 空间分开扫码登录：NeroNet QQ 二维码、退出、凭据，及 ptlogin 空间二维码。",
     PLUGIN_VERSION,
 )
 class NeroNetLoginPlugin(Star):
@@ -66,6 +82,8 @@ class NeroNetLoginPlugin(Star):
         self.config = config if config is not None else {}
         self._registered: list[tuple[str, object]] = []
         self._cred_last_attempt = 0.0
+        self._qzone_session: dict[str, Any] | None = None
+        self._qzone_lock = asyncio.Lock()
         try:
             self.data_root = Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve()
             self.data_root.mkdir(parents=True, exist_ok=True)
@@ -73,6 +91,10 @@ class NeroNetLoginPlugin(Star):
             logger.warning("[NeroNetLogin] 数据目录不可用，退回插件目录", exc_info=True)
             self.data_root = Path(__file__).resolve().parent
         self._register_routes()
+        try:
+            asyncio.get_running_loop().create_task(self._startup_refresh_credentials())
+        except RuntimeError:
+            pass
 
     # ---- 路由 ----------------------------------------------------------
 
@@ -90,10 +112,24 @@ class NeroNetLoginPlugin(Star):
              "Ask the host to log the NeroNet QQ account out"),
             (PREFIX + "/refresh-credentials", self.api_refresh_credentials,
              ["POST"], "Refresh QQ Zone credentials via OneBot directly"),
+            (PREFIX + "/qzone-start", self.api_qzone_start, ["POST"],
+             "Start QQ Zone ptlogin QR code login"),
+            (PREFIX + "/qzone-status", self.api_qzone_status, ["GET"],
+             "Poll QQ Zone ptlogin QR code login state"),
         )
         for route, handler, methods, description in routes:
             register_api(route, handler, methods, description)
             self._registered.append((route, handler))
+
+    async def _startup_refresh_credentials(self) -> None:
+        await asyncio.sleep(15)
+        if self._qzone_credential_protected():
+            logger.info("[NeroNetLogin] 空间扫码凭据有效期内，跳过启动自动刷新")
+            return
+        try:
+            await self._fetch_credentials()
+        except Exception as error:
+            logger.warning("[NeroNetLogin] 启动刷新凭据失败: %s", error)
 
     async def terminate(self) -> None:
         registered = getattr(self.context, "registered_web_apis", None)
@@ -249,6 +285,10 @@ class NeroNetLoginPlugin(Star):
                 stale = (time.time() - cred.stat().st_mtime) > 6 * 3600
             except OSError:
                 stale = True
+            record = self._credential_record()
+            result["credential_source"] = str(record.get("source") or "")
+            if self._qzone_credential_protected(record):
+                stale = False
             if result.get("ready") and stale:
                 # 页面 3 秒轮询，不能每次都打 OneBot：失败后 15 秒再试。
                 if time.time() - self._cred_last_attempt >= 15:
@@ -387,31 +427,261 @@ class NeroNetLoginPlugin(Star):
                         result = await self._call(bot, action, params)
                     except Exception:
                         continue
-                    self._parse_cookies(result, fields)
-                    if (fields.get("uin") or fields.get("p_uin")) and (fields.get("p_skey") or fields.get("skey")):
-                        break
-                if (fields.get("uin") or fields.get("p_uin")) and (fields.get("p_skey") or fields.get("skey")):
-                    break
+                    got: dict[str, str] = {}
+                    self._parse_cookies(result, got)
+                    if got:
+                        import hashlib
+                        logger.info("[NeroNetLogin] 凭据来源 action=%s domain=%s fields=%s p_skey_hash=%s",
+                                    action, domain or "-", sorted(got),
+                                    hashlib.sha256(str(got.get("p_skey") or "").encode()).hexdigest()[:8])
+                        for _k, _v in got.items():
+                            fields.setdefault(_k, _v)
             if fields: break
+        return await self._store_credentials(fields, "onebot")
+
+    def _credential_record(self) -> dict[str, Any]:
+        try:
+            record = json.loads(
+                (self.data_root / "qzone-credential.json")
+                .read_text(encoding="utf-8"))
+            return record if isinstance(record, dict) else {}
+        except Exception:
+            return {}
+
+    def _qzone_credential_protected(self, record=None) -> bool:
+        record = self._credential_record() if record is None else record
+        if record.get("source") != "qzone-qr":
+            return False
+        fetched = record.get("fetched_at")
+        return isinstance(fetched, (int, float)) and \
+            (time.time() - fetched) < QZONE_CRED_PROTECT_SECONDS
+
+    async def _store_credentials(self, fields, source):
         uin = str(fields.get("uin") or fields.get("p_uin") or "").lstrip("oO")
         if not uin.isdigit() or not (fields.get("p_skey") or fields.get("skey")):
             raise _Denied("neronet_credentials_unavailable",
-                          "OneBot 未返回可用的 QQ 空间凭据（缺 uin 或 p_skey/skey）")
-        cookie_text = "; ".join(f"{k}={v}" for k, v in fields.items())
+                          "未拿到可用的 QQ 空间凭据（缺 uin 或 p_skey/skey）")
+        order = ("uin", "p_uin", "skey", "p_skey", "pt4_token", "pt_key",
+                 "qzonetoken", "RK", "ptcz", "ptui_loginuin")
+        keys = [k for k in order if fields.get(k)] + \
+            [k for k in fields if k not in order and fields.get(k)]
+        cookie_text = "; ".join(f"{k}={fields[k]}" for k in keys)
         record = {"uin_masked": uin[:1] + "*" * max(0, len(uin)-3) + uin[-2:],
                   "fields": sorted(fields), "fetched_at": int(time.time()),
-                  "cookie": cookie_text}
+                  "source": source, "cookie": cookie_text}
         def _save():
             target = self.data_root / "qzone-credential.json"
             target.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
             os.chmod(target, 0o600)
-            # 同步给 companion 上游手动 Cookie 路径（qzone_cookie.txt）
+            # 同步给 companion 上游手动 Cookie 路径（qzone_cookie.txt），
+            # 陪伴取凭据时手动 Cookie 优先于 OneBot。
             companion_dir = self.data_root.parent / "astrbot_plugin_private_companion"
             if companion_dir.is_dir():
                 cookie_file = companion_dir / "qzone_cookie.txt"
                 cookie_file.write_text(cookie_text, encoding="utf-8")
                 os.chmod(cookie_file, 0o600)
         await asyncio.to_thread(_save)
-        logger.info("[NeroNetLogin] QQ空间凭据已刷新 fields=%s", sorted(fields))
+        logger.info("[NeroNetLogin] QQ空间凭据已保存 source=%s fields=%s",
+                    source, sorted(fields))
         return {"requested": True, "credential_ready": True,
-                "uin_masked": record["uin_masked"], "fields": record["fields"]}
+                "uin_masked": record["uin_masked"], "fields": record["fields"],
+                "source": source}
+
+    # ---- QQ 空间扫码（ptlogin，与 QQ 登录分开） ------------------------
+
+    def _qzone_proxy_candidates(self) -> list[str | None]:
+        candidates: list[str | None] = [None]  # 先直连
+        configured = str(self.config.get("qzone_proxy") or "").strip()
+        env_proxy = str(os.environ.get("https_proxy")
+                        or os.environ.get("HTTPS_PROXY") or "").strip()
+        for proxy in (configured, env_proxy, "http://127.0.0.1:7890"):
+            if proxy and proxy not in candidates:
+                candidates.append(proxy)
+        return candidates
+
+    @staticmethod
+    def _qzone_opener(proxy):
+        jar = http.cookiejar.CookieJar()
+        proxy_map = {"http": proxy, "https": proxy} if proxy else {}
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar),
+            urllib.request.ProxyHandler(proxy_map))
+        return opener, jar
+
+    @staticmethod
+    def _qzone_get(opener, url, referer="https://qzone.qq.com/"):
+        request_obj = urllib.request.Request(url, headers={
+            "User-Agent": QZONE_UA, "Referer": referer})
+        with opener.open(request_obj, timeout=12) as response:
+            return response.read(2 * 1024 * 1024)
+
+    @staticmethod
+    def _hash33(value: str) -> int:
+        result = 0
+        for char in value:
+            result += (result << 5) + ord(char)
+        return result & 2147483647
+
+    @staticmethod
+    def _gtk(secret: str) -> int:
+        result = 5381
+        for char in secret:
+            result += (result << 5) + ord(char)
+        return result & 2147483647
+
+    def _start_qzone_login(self) -> dict[str, Any]:
+        url = ("https://ssl.ptlogin2.qq.com/ptqrshow?"
+               + urllib.parse.urlencode({
+                   "appid": QZONE_APPID, "e": "2", "l": "M", "s": "3",
+                   "d": "72", "v": "4", "t": f"{time.time():.6f}",
+                   "daid": QZONE_DAID, "pt_3rd_aid": "0"}))
+        last_error = None
+        for proxy in self._qzone_proxy_candidates():
+            opener, jar = self._qzone_opener(proxy)
+            try:
+                png = self._qzone_get(opener, url)
+            except Exception as error:
+                last_error = error
+                continue
+            qrsig = next((c.value for c in jar if c.name == "qrsig"), "")
+            if not png.startswith(b"\x89PNG") or not qrsig:
+                last_error = ValueError("ptlogin 未返回二维码")
+                continue
+            self._qzone_session = {
+                "opener": opener, "jar": jar, "qrsig": qrsig,
+                "created": time.time(), "state": "waiting",
+                "last_poll": 0.0, "result": None}
+            logger.info("[NeroNetLogin] QQ空间二维码已生成 route=%s",
+                        "proxy" if proxy else "direct")
+            return {"state": "waiting",
+                    "qr": "data:image/png;base64,"
+                          + base64.b64encode(png).decode("ascii"),
+                    "qr_at": int(time.time() * 1000),
+                    "expires_in": QZONE_QR_TTL}
+        raise _Denied("qzone_qr_failed",
+                      f"空间二维码没拿到：{last_error}")
+
+    def _poll_qzone_login(self) -> dict[str, Any]:
+        session = self._qzone_session
+        if not session:
+            record = self._credential_record()
+            return {"state": "idle",
+                    "credential_ready": bool(record),
+                    "credential_source": str(record.get("source") or ""),
+                    "uin_masked": str(record.get("uin_masked") or "")}
+        if session.get("result"):
+            return dict(session["result"])
+        if time.time() - session["created"] > QZONE_QR_TTL:
+            session["state"] = "expired"
+            return {"state": "expired"}
+        if time.time() - session["last_poll"] < 1.5:
+            return {"state": session["state"]}
+        session["last_poll"] = time.time()
+        params = {
+            "u1": "https://user.qzone.qq.com/",
+            "ptqrtoken": self._hash33(session["qrsig"]),
+            "ptredirect": "0", "h": "1", "t": "1", "g": "1",
+            "from_ui": "1", "ptlang": "2052",
+            "action": f"0-0-{int(time.time() * 1000)}",
+            "js_ver": "24020516", "js_type": "1", "login_sig": "",
+            "pt_uistyle": "40", "aid": QZONE_APPID, "daid": QZONE_DAID}
+        url = ("https://ssl.ptlogin2.qq.com/ptqrlogin?"
+               + urllib.parse.urlencode(params))
+        try:
+            text = self._qzone_get(session["opener"], url).decode(
+                "utf-8", "replace")
+        except Exception as error:
+            logger.warning("[NeroNetLogin] 空间扫码轮询失败: %s", error)
+            return {"state": session["state"]}
+        parts = re.findall(r"'([^']*)'", text)
+        code = parts[0] if parts else ""
+        if code == "66":
+            session["state"] = "waiting"
+        elif code == "67":
+            session["state"] = "scanned"
+        elif code == "65":
+            session["state"] = "expired"
+        elif code == "0" and len(parts) > 2 and parts[2]:
+            return self._finish_qzone_login(session, parts[2])
+        else:
+            session["state"] = "failed"
+            logger.warning("[NeroNetLogin] 空间扫码返回 code=%s", code)
+        return {"state": session["state"]}
+
+    def _finish_qzone_login(self, session, redirect_url):
+        opener, jar = session["opener"], session["jar"]
+        try:
+            self._qzone_get(opener, redirect_url,
+                            referer="https://ssl.ptlogin2.qq.com/")
+        except Exception as error:
+            logger.warning("[NeroNetLogin] 空间 check_sig 失败: %s", error)
+        fields = {c.name: c.value for c in jar if c.value}
+        if not fields.get("p_skey"):
+            # 有的链路 check_sig 只下发 pt4_token，再访空间首页补 p_skey。
+            uin = str(fields.get("uin") or fields.get("p_uin") or "").lstrip("oO")
+            for extra in ("https://user.qzone.qq.com/" + uin,
+                          "https://h5.qzone.qq.com/mqzone/index"):
+                try:
+                    self._qzone_get(opener, extra)
+                except Exception:
+                    continue
+                fields = {c.name: c.value for c in jar if c.value}
+                if fields.get("p_skey"):
+                    break
+        fields.pop("qrsig", None)
+        feed_ok, feed_code = self._verify_qzone_feed(opener, fields)
+        result = {"state": "success", "fields": fields,
+                  "feed_ok": feed_ok, "feed_code": feed_code}
+        session["state"] = "success"
+        session["result"] = {k: v for k, v in result.items() if k != "fields"}
+        logger.info("[NeroNetLogin] QQ空间扫码成功 fields=%s feed_ok=%s code=%s",
+                    sorted(fields), feed_ok, feed_code)
+        return result
+
+    def _verify_qzone_feed(self, opener, fields):
+        uin = str(fields.get("uin") or fields.get("p_uin") or "").lstrip("oO")
+        secret = fields.get("p_skey") or fields.get("skey") or ""
+        if not uin.isdigit() or not secret:
+            return False, "missing"
+        params = {
+            "uin": uin, "hostUin": uin, "inCharset": "utf-8",
+            "outCharset": "utf-8", "notice": "0", "sort": "0", "pos": "0",
+            "num": "1", "code_version": "1", "format": "jsonp",
+            "need_private_comment": "1", "g_tk": self._gtk(secret)}
+        url = ("https://user.qzone.qq.com/proxy/domain/taotao.qq.com"
+               "/cgi-bin/emotion_cgi_msglist_v6?"
+               + urllib.parse.urlencode(params))
+        try:
+            text = self._qzone_get(
+                opener, url,
+                referer=f"https://user.qzone.qq.com/{uin}").decode(
+                    "utf-8", "replace")
+        except Exception as error:
+            logger.warning("[NeroNetLogin] 空间动态验证失败: %s", error)
+            return False, "request_failed"
+        match = re.search(r'"code"\s*:\s*(-?\d+)', text)
+        code = match.group(1) if match else "unknown"
+        return code == "0", code
+
+    async def api_qzone_start(self) -> dict[str, Any]:
+        try:
+            self._require_operator()
+            async with self._qzone_lock:
+                return _ok(await asyncio.to_thread(self._start_qzone_login))
+        except _Denied as error:
+            return _failed(error.code, error.reason)
+
+    async def api_qzone_status(self) -> dict[str, Any]:
+        try:
+            self._require_operator()
+            async with self._qzone_lock:
+                result = await asyncio.to_thread(self._poll_qzone_login)
+                fields = result.pop("fields", None)
+                if result.get("state") == "success" and fields:
+                    info = await self._store_credentials(fields, "qzone-qr")
+                    result.update(info)
+                    if self._qzone_session:
+                        self._qzone_session["result"] = dict(result)
+                return _ok(result)
+        except _Denied as error:
+            return _failed(error.code, error.reason)
