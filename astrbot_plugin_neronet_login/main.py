@@ -32,7 +32,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api.web import request
 
 PLUGIN_NAME = "astrbot_plugin_neronet_login"
-PLUGIN_VERSION = "1.2.2"
+PLUGIN_VERSION = "1.2.3"
 PREFIX = f"/{PLUGIN_NAME}"
 # 刷新凭据本插件自己经 OneBot 取（get_cookies/get_credentials），
 # 存本插件数据目录，并同步一份 qzone_cookie.txt 到 companion 数据目录，
@@ -53,7 +53,7 @@ QZONE_QR_TTL = 180
 # 凭据过期时正是靠空间扫码救回来，覆盖回去等于白扫）。
 QZONE_CRED_PROTECT_SECONDS = 24 * 3600
 QZONE_CRED_SOURCES = {"qzone-qr", "qzone-password"}
-# ptlogin 账号密码的 RSA 公钥（模数/e=3，网页登录固定值）。
+# ptlogin 账号密码的 RSA 公钥（2048 位模数/e=65537，网页登录固定值）。
 QZONE_RSA_MODULUS = int(
     "E9A815AB9D6E86ABBF33A4AC64E9196D5BE44A09BD0ED6AE052914E1A865AC8331"
     "FED863DE8EA697E9A7F63329E5E23CDA09C72570F46775B7E39EA9670086F847D3"
@@ -61,7 +61,7 @@ QZONE_RSA_MODULUS = int(
     "653E3658BE4BA73E4480156B390BB73BC1F8B33578E7A4E12440E9396F2552C1A"
     "FF1C92E797EBACDC37C109AB7BCE2367A19C56A033EE04534723CC2558CB27368"
     "F5B9D32C04D12DBD86BBD68B1D99B7C349A8453EA75D1B2E94491AB30ACF6C46A"
-    "36A75B721B312BEDF4E7AAD21E54E9BCBDF8144C79B6E3C05EB4A1547750D224C"
+    "36A75B721B312BEDF4E7AAD21E54E9BCBCF8144C79B6E3C05EB4A1547750D224C"
     "0085D80E6DA3907C3D945051C13C7C1DCEFD6520EE8379C4F5231ED", 16)
 QZONE_RSA_EXPONENT = 65537
 QZONE_JS_VER = "26111016"
@@ -731,12 +731,14 @@ class NeroNetLoginPlugin(Star):
         plain += secrets.token_bytes(pad + 2)
         plain += data
         plain += b"\0" * 7
-        out, prev, feedback = bytearray(), bytes(8), bytes(8)
+        # 反馈顺序与 c_login_2.js 一致：明文先异或上一密文块，
+        # TEA 输出再异或上一明文块（写反服务端解不开，报 code=7）。
+        out, prev_out, prev_in = bytearray(), bytes(8), bytes(8)
         for off in range(0, len(plain), 8):
-            chunk = bytes(a ^ b for a, b in zip(plain[off:off + 8], feedback))
+            chunk = bytes(a ^ b for a, b in zip(plain[off:off + 8], prev_out))
             enc = block(chunk)
-            out += bytes(a ^ b for a, b in zip(enc, prev))
-            prev, feedback = bytes(out[off:off + 8]), chunk
+            out += bytes(a ^ b for a, b in zip(enc, prev_in))
+            prev_out, prev_in = bytes(out[off:off + 8]), chunk
         return bytes(out)
 
     @classmethod
@@ -856,7 +858,7 @@ class NeroNetLoginPlugin(Star):
         if not session or session.get("uin") != uin \
                 or time.time() - session["created"] > QZONE_QR_TTL:
             raise _Denied("qzone_password_session_expired",
-                          "先点「获取验证码」再登录（会话 3 分钟有效）")
+                          "验证码会话过期，点验证码图片刷新再登录")
         vcode = (captcha or session.get("verifycode") or "").strip()
         if session["need_captcha"] and not vcode:
             raise _Denied("qzone_captcha_required", "请输入验证码")
@@ -864,8 +866,9 @@ class NeroNetLoginPlugin(Star):
         jar_cookies = {c.name: c.value for c in session["jar"] if c.value}
         params = {
             "u": uin, "p": encrypted, "verifycode": vcode,
-            # 图片验证码走旧通道 pt_vcode_v1=0（滑块才是 1）。
-            "pt_vcode_v1": "0",
+            # 要验证码时 pt_vcode_v1=1（图片/滑块都算），免验证码的
+            # 默认 verifycode（! 开头）才是 0，与 c_login_2.js 一致。
+            "pt_vcode_v1": "1" if session["need_captcha"] else "0",
             "pt_verifysession_v1": session.get("verifysession")
             or jar_cookies.get("verifysession")
             or jar_cookies.get("ptvfsession") or "",
@@ -876,8 +879,9 @@ class NeroNetLoginPlugin(Star):
             "ptlang": "2052", "js_ver": QZONE_JS_VER, "js_type": "1",
             "login_sig": session.get("login_sig") or "",
             "pt_uistyle": "40",
-            "action": f"2-6-{int(time.time() * 1000)}",
-            "mibao_css": "m_qzone"}
+            "action": f"{3 if session['need_captcha'] else 2}-1-"
+                      f"{int(time.time() * 1000)}",
+            "mibao_css": "m_qzone", "o1vId": ""}
         if session.get("ptdrvs"):
             params["ptdrvs"] = session["ptdrvs"]
         if session.get("sid"):
@@ -903,8 +907,8 @@ class NeroNetLoginPlugin(Star):
         logger.warning("[NeroNetLogin] 空间账号密码登录失败 code=%s 原因=%s",
                        code, message)
         hints = {"3": "账号或密码不对，请重新输入",
-                 "4": "验证码不对，重新获取验证码",
-                 "7": "登录输入有误或网络环境异常，重新获取验证码再试，不行换扫码",
+                 "4": "验证码不对，点图片刷新验证码",
+                 "7": "提交参数错误，点图片刷新验证码再试，不行换扫码",
                  "19": "账号要安全验证，换扫码登录",
                  "10009": "要滑块验证，换扫码登录"}
         raise _Denied("qzone_password_login_failed",

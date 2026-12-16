@@ -205,14 +205,14 @@
       body = `<p class="hint">空间已登录${info.uin_masked ? `（${escapeHTML(info.uin_masked)}）` : ""}，凭据已写给陪伴。`
         + (info.feed_ok ? "动态接口验证通过。" : "动态接口还没验证通过，稍后在陪伴页点重新读取。") + `</p>`;
     } else if (st === "expired") {
-      body = `<p class="hint">二维码过期了，点「获取空间二维码」重新出码。</p>`;
+      body = `<p class="hint">二维码过期了，点「二维码」重新出码。</p>`;
     } else if (st === "failed") {
       body = `<p class="hint">空间扫码没成功，重新出码再试。</p>`;
     } else if (info?.credential_ready) {
       body = `<p class="hint">空间凭据已就绪${info.uin_masked ? `（${escapeHTML(info.uin_masked)}）` : ""}`
         + ((info.credential_source === "qzone-qr" || info.credential_source === "qzone-password") ? "，来自空间登录。" : "，来自 OneBot。失效时在这里扫码重登。") + `</p>`;
     } else {
-      body = `<p class="hint">空间还没登录，点「获取空间二维码」扫码。</p>`;
+      body = `<p class="hint">空间还没登录，点「二维码」扫码。</p>`;
     }
     $("qz-body").innerHTML = body;
     const qzLoggedIn = st === "success" || Boolean(info?.credential_ready);
@@ -220,7 +220,7 @@
     $("qz-card").setAttribute("aria-busy", String(qz.busy));
     const dis = qz.busy ? "disabled" : "";
     $("qz-actions").innerHTML =
-      `<button class="primary" type="button" data-qz="start" ${dis}>${qz.busy ? "正在出码…" : (st === "waiting" || st === "scanned" ? "刷新二维码" : "获取空间二维码")}</button>`
+      `<button class="primary" type="button" data-qz="start" ${dis}>${qz.busy ? "正在出码…" : (st === "waiting" || st === "scanned" ? "刷新二维码" : "二维码")}</button>`
       + (qzLoggedIn && !qz.showPw
         ? `<button type="button" data-qz="show-pw">账号密码重新登录</button>` : "");
   }
@@ -266,16 +266,23 @@
     $("qq-password").value = "";
     notice("NeroNet 不支持 QQ 账号密码登录，只能扫码（或 VNC 进 QQ 窗口输）。密码没有发送。", true);
   });
-  $("qz-pw-start").addEventListener("click", async () => {
+  /* 填完 QQ 号自动出验证码（停顿 800ms 才查，避免逐字打 ptlogin），
+     点验证码图片强制刷新；同一号码不重复查。 */
+  let qzPwUin = "";
+  let qzPwTimer = null;
+  async function refreshQzoneCaptcha(force = false) {
     const uin = $("qz-uin").value.trim();
-    if (!uin) { qzNotice("先填 QQ 号。", true); return; }
+    if (!/^\d{5,12}$/.test(uin)) return false;
+    if (!force && uin === qzPwUin) return true;
     qzNotice("正在检查账号…");
     const result = await fetchApi("POST", "qzone-password-start", {uin});
-    if (!result.ok) { qzNotice(result.error?.message || "检查没通。", true); return; }
+    if (!result.ok) { qzNotice(result.error?.message || "检查没通。", true); return false; }
+    qzPwUin = uin;
+    $("qz-captcha").value = "";
     if (result.data?.captcha) {
       $("qz-captcha-img").src = result.data.captcha;
       $("qz-captcha-row").hidden = false;
-      qzNotice("输入验证码和密码后点登录。");
+      qzNotice("输入验证码和密码后点登录，点图片可刷新验证码。");
     } else if (result.data?.captcha_slider) {
       $("qz-captcha-row").hidden = true;
       qzNotice("这个账号要滑块验证，账号密码登不了，用上方扫码。", true);
@@ -283,13 +290,28 @@
       $("qz-captcha-row").hidden = true;
       qzNotice("不用验证码，填密码点登录。");
     }
+    return true;
+  }
+  $("qz-uin").addEventListener("input", () => {
+    if (qzPwTimer) clearTimeout(qzPwTimer);
+    qzPwTimer = setTimeout(() => { void refreshQzoneCaptcha(); }, 800);
   });
+  $("qz-uin").addEventListener("change", () => { void refreshQzoneCaptcha(); });
+  $("qz-captcha-img").addEventListener("click", () => { void refreshQzoneCaptcha(true); });
   $("qz-pw-login").addEventListener("click", async () => {
     const uin = $("qz-uin").value.trim();
     const password = $("qz-password").value;
     const captcha = $("qz-captcha").value.trim();
-    $("qz-password").value = "";
     if (!uin || !password) { qzNotice("填 QQ 号和密码。", true); return; }
+    if (uin !== qzPwUin) {
+      if (await refreshQzoneCaptcha()) {
+        qzNotice($("qz-captcha-row").hidden
+          ? "不用验证码，再点一次登录。"
+          : "验证码已出，输入后点登录。");
+      }
+      return;
+    }
+    $("qz-password").value = "";
     qzNotice("正在登录空间…");
     const result = await fetchApi("POST", "qzone-password-login", {uin, password, captcha});
     if (!result.ok) { qzNotice(result.error?.message || "空间登录没成功。", true); return; }
