@@ -14,7 +14,7 @@
   <div id="body"><p class="hint" role="status">正在读取 QQ 登录状态…</p></div>
   <p class="notice" id="notice" hidden></p>
   <div class="row" id="actions"></div>
-  <div class="pw">
+  <div class="pw" id="qq-pw" hidden>
     <p class="sub">账号密码登录（NeroNet 无此接口，QQ 只能扫码）</p>
     <input id="qq-uin" inputmode="numeric" autocomplete="off" placeholder="QQ 号">
     <input id="qq-password" type="password" autocomplete="off" placeholder="QQ 密码">
@@ -27,7 +27,7 @@
   <div id="qz-body"><p class="hint" role="status">正在读取空间登录状态…</p></div>
   <p class="notice" id="qz-notice" hidden></p>
   <div class="row" id="qz-actions"></div>
-  <div class="pw">
+  <div class="pw" id="qz-pw" hidden>
     <p class="sub">或账号密码登录（密码不保存）</p>
     <input id="qz-uin" inputmode="numeric" autocomplete="off" placeholder="QQ 号">
     <input id="qz-password" type="password" autocomplete="off" placeholder="QQ 密码">
@@ -42,6 +42,6 @@
   </div>
 </main>
 <script src="/api/plugin/page/bridge-sdk.js" defer></script>
-<script src="./app.js?v=20261217-password2" defer></script>
+<script src="./app.js?v=20261217-password3" defer></script>
 </body>
 </html>

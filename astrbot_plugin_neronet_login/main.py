@@ -32,7 +32,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api.web import request
 
 PLUGIN_NAME = "astrbot_plugin_neronet_login"
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.2.2"
 PREFIX = f"/{PLUGIN_NAME}"
 # 刷新凭据本插件自己经 OneBot 取（get_cookies/get_credentials），
 # 存本插件数据目录，并同步一份 qzone_cookie.txt 到 companion 数据目录，

@@ -9,7 +9,7 @@
   const escapeHTML = (value) => String(value ?? "").replace(/[&<>\"']/g,
     (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const state = {info: null, busy: false, action: "", error: "", confirmLogout: false};
-  const qz = {info: null, busy: false, qr: "", qrAt: 0};
+  const qz = {info: null, busy: false, qr: "", qrAt: 0, showPw: false};
   let bridge = null;
   let pollTimer = null;
   let qzTimer = null;
@@ -90,6 +90,7 @@
       body = `<p class="hint">NeroNet 状态：${escapeHTML(info.state || "未知")}。</p>`;
     }
     $("body").innerHTML = body;
+    $("qq-pw").hidden = !info || Boolean(info.ready);
     $("card").setAttribute("aria-busy", String(busy || !info));
     const dis = busy ? "disabled" : "";
     let actions = "";
@@ -214,10 +215,14 @@
       body = `<p class="hint">空间还没登录，点「获取空间二维码」扫码。</p>`;
     }
     $("qz-body").innerHTML = body;
+    const qzLoggedIn = st === "success" || Boolean(info?.credential_ready);
+    $("qz-pw").hidden = qzLoggedIn && !qz.showPw;
     $("qz-card").setAttribute("aria-busy", String(qz.busy));
     const dis = qz.busy ? "disabled" : "";
     $("qz-actions").innerHTML =
-      `<button class="primary" type="button" data-qz="start" ${dis}>${qz.busy ? "正在出码…" : (st === "waiting" || st === "scanned" ? "刷新二维码" : "获取空间二维码")}</button>`;
+      `<button class="primary" type="button" data-qz="start" ${dis}>${qz.busy ? "正在出码…" : (st === "waiting" || st === "scanned" ? "刷新二维码" : "获取空间二维码")}</button>`
+      + (qzLoggedIn && !qz.showPw
+        ? `<button type="button" data-qz="show-pw">账号密码重新登录</button>` : "");
   }
   function scheduleQzonePoll() {
     if (qzTimer) { clearTimeout(qzTimer); qzTimer = null; }
@@ -296,6 +301,7 @@
   });
   $("qz-actions").addEventListener("click", (event) => {
     const button = event.target.closest("[data-qz]");
+    if (button.dataset.qz === "show-pw") { qz.showPw = true; paintQzone(); return; }
     if (button && !button.disabled && !qz.busy) void startQzone();
   });
 
