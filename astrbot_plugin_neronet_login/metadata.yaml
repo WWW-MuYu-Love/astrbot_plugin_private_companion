@@ -1,5 +1,5 @@
 name: astrbot_plugin_neronet_login
-display_name: NeroNet 登录
+display_name: QQ扫码登录
 author: WWW-MuYu-Love
 license: AGPL-3.0-only
 version: 1.0.0

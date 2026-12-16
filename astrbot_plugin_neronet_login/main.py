@@ -65,6 +65,7 @@ class NeroNetLoginPlugin(Star):
         super().__init__(context, config)
         self.config = config if config is not None else {}
         self._registered: list[tuple[str, object]] = []
+        self._cred_last_attempt = 0.0
         try:
             self.data_root = Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve()
             self.data_root.mkdir(parents=True, exist_ok=True)
@@ -165,15 +166,42 @@ class NeroNetLoginPlugin(Star):
 
     # ---- NeroNet 状态/二维码 -------------------------------------------
 
-    def _status_url(self) -> str:
-        url = str(self.config.get("status_url") or "").strip()
-        return url or "http://127.0.0.1:5100/"
+    def _status_candidates(self) -> list[str]:
+        # 环境判断：容器部署（/.dockerenv 存在）优先走 neronet:5101 代理
+        # （5100 只绑 NeroNet 容器回环，配置里的 127.0.0.1:5100 是手机
+        # 同机部署的旧值）；同机部署保持配置优先、旧地址兜底。
+        configured = str(self.config.get("status_url") or "").strip()
+        if Path("/.dockerenv").exists():
+            urls = ["http://neronet:5101/"]
+            if configured and configured not in urls:
+                urls.append(configured)
+        else:
+            urls = [configured] if configured else []
+            urls.append("http://neronet:5101/")
+        if "http://127.0.0.1:5100/" not in urls:
+            urls.append("http://127.0.0.1:5100/")
+        return urls
 
     def _neronet_status(self) -> dict[str, Any]:
         """NeroNet supervisor 健康端点（无鉴权，仅回环）。"""
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        last_error = None
+        for url in self._status_candidates():
+            request_obj = urllib.request.Request(url)
+            if "127.0.0.1" not in url and "localhost" not in url:
+                # NeroNet 状态端点校验 Host，非回环地址要带回环 Host。
+                request_obj.add_header("Host", "127.0.0.1:5100")
+            try:
+                return self._fetch_status(opener, request_obj)
+            except Exception as error:  # 换下一个候选地址
+                last_error = error
+                continue
+        return {"reachable": False, "waiting": False,
+                "ready": False, "state": ""}
+
+    def _fetch_status(self, opener, request_obj) -> dict[str, Any]:
         try:
-            with opener.open(self._status_url(), timeout=3) as response:
+            with opener.open(request_obj, timeout=3) as response:
                 payload = json.loads(response.read(65536).decode("utf-8"))
         except urllib.error.HTTPError as error:
             # 等待扫码时 NeroNet 回 503（ready=false）：这是可达、未登录，
@@ -181,14 +209,9 @@ class NeroNetLoginPlugin(Star):
             try:
                 payload = json.loads(error.read(65536).decode("utf-8"))
             except Exception:
-                return {"reachable": False, "waiting": False,
-                        "ready": False, "state": ""}
-        except Exception:
-            return {"reachable": False, "waiting": False,
-                    "ready": False, "state": ""}
+                raise
         if not isinstance(payload, dict):
-            return {"reachable": False, "waiting": False,
-                    "ready": False, "state": ""}
+            raise ValueError("bad status payload")
         return {
             "reachable": True,
             "waiting": payload.get("waitingForLogin") is True,
@@ -227,11 +250,19 @@ class NeroNetLoginPlugin(Star):
             except OSError:
                 stale = True
             if result.get("ready") and stale:
-                try:
-                    info = await self._fetch_credentials()
-                    result["credential_ready"] = True
-                    result["uin_masked"] = info.get("uin_masked", "")
-                except Exception:
+                # 页面 3 秒轮询，不能每次都打 OneBot：失败后 15 秒再试。
+                if time.time() - self._cred_last_attempt >= 15:
+                    self._cred_last_attempt = time.time()
+                    try:
+                        info = await self._fetch_credentials()
+                        result["credential_ready"] = True
+                        result["uin_masked"] = info.get("uin_masked", "")
+                    except Exception as error:
+                        logger.warning(
+                            "[NeroNetLogin] 自动刷新凭据失败，15 秒后重试: %s",
+                            error)
+                        result["credential_ready"] = False
+                else:
                     result["credential_ready"] = False
             else:
                 result["credential_ready"] = cred.is_file()

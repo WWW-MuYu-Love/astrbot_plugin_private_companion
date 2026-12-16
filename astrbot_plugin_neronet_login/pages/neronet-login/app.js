@@ -1,8 +1,8 @@
 "use strict";
 /* NeroNet 登录入口（独立插件版）：逻辑照搬陪伴小屋旧入口。
- * 不自动刷新：状态只在进页面、点「登录/刷新二维码/重新读取状态」时读；
- * 退出期间每 5 秒重读一次（最多约 60 秒），退出后自动刷新凭据；
- * 扫码登录刚成功自动刷新一次凭据，首次打开页面不触发。
+ * 等待扫码/未登录期间每 3 秒自动重读状态：新码一同步就显示，
+ * 码过期自动换新码不用手动刷新，扫码成功自动跳已登录并刷新凭据；
+ * 已登录后停止轮询。退出期间每 5 秒重读一次（最多约 90 秒）。
  * 退出确认用页面内按钮，不用 window.confirm（沙箱 iframe 里被拦）。 */
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -10,6 +10,17 @@
     (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const state = {info: null, busy: false, action: "", error: "", confirmLogout: false};
   let bridge = null;
+  let pollTimer = null;
+
+  /* 未登录时轮询：二维码有效期约 1 分钟，宿主会自动换新码，
+     页面必须跟上，不然显示的是过期旧码。已登录就停。 */
+  function schedulePoll() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (state.info && !state.busy
+        && (!state.info.ready || !state.info.credential_ready)) {
+      pollTimer = setTimeout(() => { void load(); }, 3000);
+    }
+  }
 
   function clock(ms) {
     const d = new Date(ms);
@@ -63,9 +74,10 @@
     } else if (!info) {
       body = `<p class="hint" role="status">正在读取 NeroNet 登录状态…</p>`;
     } else if (info.ready) {
-      body = `<p class="hint">个人 QQ 已登录，QQ 空间通道走 OneBot。</p>`;
+      body = `<p class="hint">个人 QQ 已登录，QQ 空间通道走 OneBot。`
+        + (info.credential_ready ? "凭据已就绪。" : "凭据正在自动刷新…") + `</p>`;
     } else if (!info.reachable) {
-      body = `<p class="hint">NeroNet 没在运行（127.0.0.1:5100 不通），先在备用机上启动它。</p>`;
+      body = `<p class="hint">NeroNet 状态暂时读不到，正在自动重试…</p>`;
     } else if (info.waiting) {
       body = `<p class="hint">用手机 QQ 扫码登录机器人账号，勾选「下次登录无需手机确认」。码过期点刷新。</p>`
         + (info.qr
@@ -103,13 +115,17 @@
       return;
     }
     state.error = "";
+    notice("");
     const prev = state.info;
     const next = result.data && typeof result.data === "object" ? result.data : null;
     state.info = next;
     paint();
+    schedulePoll();
     /* 扫码登录刚成功（未登录→已登录）自动刷新一次凭据；
        首次打开页面 prev 为空不触发，避免每次进页面都刷。 */
-    if (prev && !prev.ready && next && next.ready) void refreshCredentials(true);
+    if (prev && !prev.ready && next && next.ready && !next.credential_ready) {
+      notice("QQ 已登录，凭据正在自动刷新…");
+    }
   }
 
   async function refreshQr(action) {
@@ -134,7 +150,8 @@
     if (result.ok) {
       if (!quiet) notice("凭据已刷新。");
     } else {
-      notice(result.error?.message || "刷新凭据没完成。", true);
+      notice(quiet ? "凭据还没刷新出来，正在自动重试。"
+                   : (result.error?.message || "刷新凭据没完成。"), true);
     }
     paint();
   }
@@ -156,14 +173,13 @@
     /* 宿主脚本停 QQ、清登录态、重启 NeroNet 要几十秒。退出期间保持 busy，
        每 5 秒重新读取一次，等它真的变成未登录（或最多约 60 秒），
        然后自动刷新凭据清掉旧账号状态，不用再手动点。 */
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 18; i++) {
       await new Promise((resolve) => setTimeout(resolve, 5000));
       await load();
       if (state.info && !state.info.ready) break;
     }
     state.busy = false;
     state.action = "";
-    await refreshCredentials(true);
     await load();
   }
 
