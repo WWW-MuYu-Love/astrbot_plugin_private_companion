@@ -9,7 +9,7 @@
   const escapeHTML = (value) => String(value ?? "").replace(/[&<>\"']/g,
     (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const state = {info: null, busy: false, action: "", error: "", confirmLogout: false};
-  const qz = {info: null, busy: false, qr: "", qrAt: 0, showPw: false};
+  const qz = {info: null, busy: false, qr: "", qrAt: 0, mode: ""};
   let bridge = null;
   let pollTimer = null;
   let qzTimer = null;
@@ -216,13 +216,10 @@
     }
     $("qz-body").innerHTML = body;
     const qzLoggedIn = st === "success" || Boolean(info?.credential_ready);
-    $("qz-pw").hidden = qzLoggedIn && !qz.showPw;
+    $("qz-pw").hidden = qz.mode === "qr" || (qzLoggedIn && qz.mode !== "pw");
     $("qz-card").setAttribute("aria-busy", String(qz.busy));
-    const dis = qz.busy ? "disabled" : "";
-    $("qz-actions").innerHTML =
-      `<button class="primary" type="button" data-qz="start" ${dis}>${qz.busy ? "正在出码…" : (st === "waiting" || st === "scanned" ? "刷新二维码" : "二维码")}</button>`
-      + (qzLoggedIn && !qz.showPw
-        ? `<button type="button" data-qz="show-pw">账号密码重新登录</button>` : "");
+    $("qz-qr-btn").disabled = qz.busy;
+    $("qz-qr-btn").textContent = qz.busy ? "正在出码…" : "二维码";
   }
   function scheduleQzonePoll() {
     if (qzTimer) { clearTimeout(qzTimer); qzTimer = null; }
@@ -299,6 +296,9 @@
   $("qz-uin").addEventListener("change", () => { void refreshQzoneCaptcha(); });
   $("qz-captcha-img").addEventListener("click", () => { void refreshQzoneCaptcha(true); });
   $("qz-pw-login").addEventListener("click", async () => {
+    if ($("qz-pw").hidden) {
+      qz.mode = "pw"; paintQzone(); $("qz-uin").focus(); return;
+    }
     const uin = $("qz-uin").value.trim();
     const password = $("qz-password").value;
     const captcha = $("qz-captcha").value.trim();
@@ -321,10 +321,12 @@
     qzNotice("空间登录成功，凭据已刷新。");
     void load();
   });
-  $("qz-actions").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-qz]");
-    if (button.dataset.qz === "show-pw") { qz.showPw = true; paintQzone(); return; }
-    if (button && !button.disabled && !qz.busy) void startQzone();
+  $("qz-qr-btn").addEventListener("click", () => {
+    qz.mode = "qr"; paintQzone();
+    if (!qz.busy) void startQzone();
+  });
+  $("qz-relogin-btn").addEventListener("click", () => {
+    qz.mode = "pw"; paintQzone(); $("qz-uin").focus();
   });
 
   $("actions").addEventListener("click", (event) => {

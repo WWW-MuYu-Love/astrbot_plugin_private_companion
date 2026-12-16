@@ -26,7 +26,6 @@
   <p class="sub">空间单独扫码，凭据写给陪伴插件读动态、点赞、发说说。</p>
   <div id="qz-body"><p class="hint" role="status">正在读取空间登录状态…</p></div>
   <p class="notice" id="qz-notice" hidden></p>
-  <div class="row" id="qz-actions"></div>
   <div class="pw" id="qz-pw" hidden>
     <p class="sub">或账号密码登录（密码不保存）</p>
     <input id="qz-uin" inputmode="numeric" autocomplete="off" placeholder="QQ 号">
@@ -35,12 +34,14 @@
       <input id="qz-captcha" autocomplete="off" placeholder="验证码">
       <img id="qz-captcha-img" alt="验证码" title="点击刷新验证码">
     </div>
-    <div class="row">
-      <button class="primary" type="button" id="qz-pw-login">账号密码登录</button>
-    </div>
+  </div>
+  <div class="row" id="qz-actions">
+    <button class="primary" type="button" id="qz-pw-login">登录</button>
+    <button type="button" id="qz-qr-btn">二维码</button>
+    <button type="button" id="qz-relogin-btn">重新登录</button>
   </div>
 </main>
 <script src="/api/plugin/page/bridge-sdk.js" defer></script>
-<script src="./app.js?v=20261217-password4" defer></script>
+<script src="./app.js?v=20261217-password6" defer></script>
 </body>
 </html>
