@@ -754,7 +754,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             watchdog.start()
         return watchdog
 
-    def _record_silent_group_bare_image(self, event, *, group_target: str, group_sender: str) -> bool:
+    def _record_silent_group_bare_image(self, event, *, group_target: str, group_sender: str, prepared=None) -> bool:
         if not group_target or not group_sender:
             return False
         from .astrbot_host.group_debounce import extract_bare_image_locators
@@ -763,7 +763,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             return False
         msg_obj = getattr(event, "message_obj", None)
         mid = str(getattr(msg_obj, "message_id", "") or "").strip()
-        if not mid:
+        if not mid or self._is_event_id_recalled_silenced(prepared, mid):
             return False
         recorded = self._recent_bare_image_cache().record(
             group_target,
@@ -1913,6 +1913,12 @@ class PrivateCompanionV2StagingPlugin(Star):
             return not retry
         self._startup_failure_key = None
         self._ensure_event_loop_watchdog()
+        data_root = getattr(self.staging, "data_root", None)
+        if data_root is not None:
+            from companion_v2.decision import LayaSettingsStore
+            from .astrbot_host.laya_client import start_laya_warmup
+
+            start_laya_warmup(LayaSettingsStore(data_root))
         logger.info("[CompanionV2] staging profile %s并开始接收入站消息",
                     "已自动初始化" if initialized_profile else "已加载")
         return True
@@ -3671,6 +3677,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     channel=channel, event_ref=event_ref, stage=stage, turn=prepared.get("turn_id"), expected=private_silent)
                 restore_core_reply_event(event)
                 if decision.get("suppress_reply"):
+                    if channel == "group" and action == "silent" and not prepared.get("debounced_inputs"):
+                        self._record_silent_group_bare_image(
+                            event, group_target=group_target, group_sender=group_sender, prepared=prepared,
+                        )
                     logger.info("[CompanionV2] Laya 决策跳过主模型 event_ref=%s turn_id=%s action=%s wait_scheduled=%s",
                                 event_ref, prepared.get("turn_id"), action, bool(decision.get("wait_scheduled")))
                 elif not private_silent:
@@ -4075,17 +4085,18 @@ class PrivateCompanionV2StagingPlugin(Star):
                         logger.debug("[CompanionV2] 群聊近期裸图候选核验跳过 error_type=%s", type(error).__name__)
             # Stage 1: Concurrent read-only / non-mutating IO prefetch (no req/state writes,
             # no 300ms tool skip timeout, no detached orphan tasks).
-            prefetched = await prefetch_core_reply_hotpath_io(
-                event,
-                req,
-                prepared,
-                application=application,
-                native_context=getattr(self.staging, "context", None),
-                now=self.staging.now,
-                cache=state,
-                internal_report=internal_report,
-                dsh_service=getattr(self, "_dsh_tasks", None),
-            )
+            with measure_core_preparation(event, "parallel_prefetch", now=self.staging.now):
+                prefetched = await prefetch_core_reply_hotpath_io(
+                    event,
+                    req,
+                    prepared,
+                    application=application,
+                    native_context=getattr(self.staging, "context", None),
+                    now=self.staging.now,
+                    cache=state,
+                    internal_report=internal_report,
+                    dsh_service=getattr(self, "_dsh_tasks", None),
+                )
             # Stage 2: Strictly serial, deterministic Apply preserving original block order
             # and KV-cache prefix byte identity across turns.
             try:
