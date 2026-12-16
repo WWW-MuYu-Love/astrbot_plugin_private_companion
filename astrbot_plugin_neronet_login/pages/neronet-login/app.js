@@ -263,38 +263,73 @@
     $("qq-password").value = "";
     notice("NeroNet 不支持 QQ 账号密码登录，只能扫码（或 VNC 进 QQ 窗口输）。密码没有发送。", true);
   });
-  /* 填完 QQ 号自动出验证码（停顿 800ms 才查，避免逐字打 ptlogin），
-     点验证码图片强制刷新；同一号码不重复查。 */
+  /* 验证码行默认显示：右边是可点的占位图框，空着也能点。
+     填完 QQ 号自动出验证码（停顿 800ms 才查，避免逐字打 ptlogin），
+     点图框强制刷新；同一号码不重复查。 */
   let qzPwUin = "";
   let qzPwTimer = null;
+  let qzCaptchaState = "empty"; /* empty/loading/ready/none/slider */
+  function paintCaptchaBox() {
+    const img = $("qz-captcha-img");
+    const placeholder = $("qz-captcha-placeholder");
+    const texts = {
+      empty: "点这里出验证码",
+      loading: "正在出验证码…",
+      none: "不用验证码",
+      slider: "要滑块验证",
+    };
+    img.hidden = qzCaptchaState !== "ready";
+    placeholder.hidden = qzCaptchaState === "ready";
+    if (texts[qzCaptchaState]) placeholder.textContent = texts[qzCaptchaState];
+  }
   async function refreshQzoneCaptcha(force = false) {
     const uin = $("qz-uin").value.trim();
-    if (!/^\d{5,12}$/.test(uin)) return false;
+    if (!/^\d{5,12}$/.test(uin)) {
+      if (force) {
+        qzNotice("先填 QQ 号，再点图框出验证码。", true);
+        $("qz-uin").focus();
+      }
+      return false;
+    }
     if (!force && uin === qzPwUin) return true;
+    qzCaptchaState = "loading";
+    paintCaptchaBox();
     qzNotice("正在检查账号…");
     const result = await fetchApi("POST", "qzone-password-start", {uin});
-    if (!result.ok) { qzNotice(result.error?.message || "检查没通。", true); return false; }
+    if (!result.ok) {
+      qzCaptchaState = "empty";
+      paintCaptchaBox();
+      qzNotice(result.error?.message || "检查没通，点图框再试。", true);
+      return false;
+    }
     qzPwUin = uin;
     $("qz-captcha").value = "";
     if (result.data?.captcha) {
       $("qz-captcha-img").src = result.data.captcha;
-      $("qz-captcha-row").hidden = false;
+      qzCaptchaState = "ready";
       qzNotice("输入验证码和密码后点登录，点图片可刷新验证码。");
     } else if (result.data?.captcha_slider) {
-      $("qz-captcha-row").hidden = true;
-      qzNotice("这个账号要滑块验证，账号密码登不了，用上方扫码。", true);
+      qzCaptchaState = "slider";
+      qzNotice("这个账号要滑块验证，账号密码登不了，点「二维码」扫码。", true);
     } else {
-      $("qz-captcha-row").hidden = true;
+      qzCaptchaState = "none";
       qzNotice("不用验证码，填密码点登录。");
     }
+    paintCaptchaBox();
     return true;
   }
   $("qz-uin").addEventListener("input", () => {
+    if ($("qz-uin").value.trim() !== qzPwUin) {
+      qzCaptchaState = "empty";
+      $("qz-captcha").value = "";
+      paintCaptchaBox();
+    }
     if (qzPwTimer) clearTimeout(qzPwTimer);
     qzPwTimer = setTimeout(() => { void refreshQzoneCaptcha(); }, 800);
   });
   $("qz-uin").addEventListener("change", () => { void refreshQzoneCaptcha(); });
-  $("qz-captcha-img").addEventListener("click", () => { void refreshQzoneCaptcha(true); });
+  $("qz-captcha-box").addEventListener("click", () => { void refreshQzoneCaptcha(true); });
+  paintCaptchaBox();
   $("qz-pw-login").addEventListener("click", async () => {
     if ($("qz-pw").hidden) {
       qz.mode = "pw"; paintQzone(); $("qz-uin").focus(); return;
@@ -305,7 +340,7 @@
     if (!uin || !password) { qzNotice("填 QQ 号和密码。", true); return; }
     if (uin !== qzPwUin) {
       if (await refreshQzoneCaptcha()) {
-        qzNotice($("qz-captcha-row").hidden
+        qzNotice(qzCaptchaState === "none"
           ? "不用验证码，再点一次登录。"
           : "验证码已出，输入后点登录。");
       }

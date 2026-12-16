@@ -24,9 +24,13 @@ button.danger{background:#b3382e;border-color:#b3382e;color:#fff}
 }
 .card + .card{margin-top:16px}
 
+#qz-actions{justify-content:center}
 .pw{margin-top:20px;padding-top:16px;border-top:1px solid #dde5dc;display:flex;flex-direction:column;gap:8px}
 .pw input{appearance:none;border:1px solid #c9d6c9;border-radius:10px;padding:9px 12px;font-size:14px;background:#fff;color:#223026;width:100%}
 .captcha{display:flex;gap:8px;align-items:center}
 .captcha input{flex:1;min-width:0}
-.captcha img{height:40px;border:1px solid #e3eae2;border-radius:8px;background:#fff;cursor:pointer;flex:none}
-@media (prefers-color-scheme:dark){.pw{border-color:#2e3831}.pw input{background:#242c27;border-color:#3a463d;color:#e6ede6}}
+.captcha-box{width:132px;height:42px;padding:0;border:1px dashed #b9c9ba;border-radius:8px;background:#f7faf7;color:#5c6a5e;cursor:pointer;flex:none;display:flex;align-items:center;justify-content:center;font-size:13px;overflow:hidden}
+.captcha-box:hover{border-color:#8fb393;color:#2e5b34}
+.captcha-box img{width:100%;height:100%;object-fit:contain;background:#fff;display:block}
+.captcha-box img[hidden]{display:none}
+@media (prefers-color-scheme:dark){.pw{border-color:#2e3831}.pw input{background:#242c27;border-color:#3a463d;color:#e6ede6}.captcha-box{background:#242c27;border-color:#3a463d;color:#93a396}}

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <title>QQ 登录</title>
-<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./style.css?v=20261217-password7">
 </head>
 <body>
 <main class="card" aria-busy="true" id="card">
@@ -30,9 +30,12 @@
     <p class="sub">或账号密码登录（密码不保存）</p>
     <input id="qz-uin" inputmode="numeric" autocomplete="off" placeholder="QQ 号">
     <input id="qz-password" type="password" autocomplete="off" placeholder="QQ 密码">
-    <div class="captcha" id="qz-captcha-row" hidden>
+    <div class="captcha" id="qz-captcha-row">
       <input id="qz-captcha" autocomplete="off" placeholder="验证码">
-      <img id="qz-captcha-img" alt="验证码" title="点击刷新验证码">
+      <button type="button" class="captcha-box" id="qz-captcha-box" title="点击刷新验证码" aria-label="点击刷新验证码">
+        <img id="qz-captcha-img" alt="验证码" hidden>
+        <span id="qz-captcha-placeholder">点这里出验证码</span>
+      </button>
     </div>
   </div>
   <div class="row" id="qz-actions">
@@ -42,6 +45,6 @@
   </div>
 </main>
 <script src="/api/plugin/page/bridge-sdk.js" defer></script>
-<script src="./app.js?v=20261217-password6" defer></script>
+<script src="./app.js?v=20261217-password7" defer></script>
 </body>
 </html>
