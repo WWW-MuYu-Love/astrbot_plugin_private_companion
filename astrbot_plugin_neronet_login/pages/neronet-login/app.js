@@ -8,7 +8,7 @@
   const $ = (id) => document.getElementById(id);
   const escapeHTML = (value) => String(value ?? "").replace(/[&<>\"']/g,
     (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-  const state = {info: null, busy: false, action: "", error: "", confirmLogout: false};
+  const state = {info: null, busy: false, action: "", error: "", confirmLogout: false, mode: ""};
   const qz = {info: null, busy: false, qr: "", qrAt: 0, mode: ""};
   let bridge = null;
   let pollTimer = null;
@@ -81,24 +81,31 @@
     } else if (!info.reachable) {
       body = `<p class="hint">NeroNet 状态暂时读不到，正在自动重试…</p>`;
     } else if (info.waiting) {
-      body = `<p class="hint">用手机 QQ 扫码登录机器人账号，勾选「下次登录无需手机确认」。码过期点刷新。</p>`
-        + (info.qr
-          ? `<p class="qr"><img alt="NeroNet QQ 登录二维码" src="${info.qr}" width="220" height="220"></p>`
-            + (info.qr_at ? `<p class="qr-at">二维码生成于 ${escapeHTML(clock(info.qr_at))}，码过期点「刷新二维码」。</p>` : "")
-          : `<p class="hint" role="status">二维码还没同步过来，稍等几秒或点刷新。</p>`);
+      body = state.mode === "qr"
+        ? `<p class="hint">用手机 QQ 扫码登录机器人账号，勾选「下次登录无需手机确认」。码过期点「二维码」刷新。</p>`
+          + (info.qr
+            ? `<p class="qr"><img alt="NeroNet QQ 登录二维码" src="${info.qr}" width="220" height="220"></p>`
+              + (info.qr_at ? `<p class="qr-at">二维码生成于 ${escapeHTML(clock(info.qr_at))}，码过期点「二维码」刷新。</p>` : "")
+            : `<p class="hint" role="status">二维码还没同步过来，稍等几秒或点「二维码」刷新。</p>`)
+        : `<p class="hint">QQ 还没登录，点「二维码」扫码。</p>`;
     } else {
       body = `<p class="hint">NeroNet 状态：${escapeHTML(info.state || "未知")}。</p>`;
     }
     $("body").innerHTML = body;
-    $("qq-pw").hidden = !info || Boolean(info.ready);
+    /* 与空间块一致：点「二维码」隐藏账号密码框显示二维码；
+       已登录默认隐藏表单，点「登录/重新登录」才显示。 */
+    $("qq-pw").hidden = !info || state.mode === "qr"
+      || (Boolean(info.ready) && state.mode !== "pw");
     $("card").setAttribute("aria-busy", String(busy || !info));
+    $("qq-pw-login").disabled = busy;
+    $("qq-qr-btn").disabled = busy;
+    $("qq-qr-btn").textContent = busy && state.action === "refresh" ? "正在出码…" : "二维码";
+    $("qq-relogin-btn").disabled = busy;
     const dis = busy ? "disabled" : "";
     let actions = "";
-    if (info && !info.ready) {
-      actions += `<button class="primary" type="button" data-action="login" ${dis}>${busy && state.action === "login" ? "正在出码…" : "登录"}</button>`
-        + `<button type="button" data-action="refresh" ${dis}>${busy && state.action === "refresh" ? "正在刷新…" : "刷新二维码"}</button>`;
+    if (!info || info.ready) {
+      actions += `<button type="button" data-action="reload" ${dis}>重新读取状态</button>`;
     }
-    actions += `<button type="button" data-action="reload" ${dis}>重新读取状态</button>`;
     if (info && info.ready) {
       actions += `<button type="button" data-action="credentials" ${dis}>${busy && state.action === "credentials" ? "正在刷新…" : "刷新凭据"}</button>`;
       actions += state.confirmLogout
@@ -107,6 +114,7 @@
         : `<button type="button" data-action="logout" ${dis}>退出登录</button>`;
     }
     $("actions").innerHTML = actions;
+    $("actions").hidden = !actions;
   }
 
   async function load() {
@@ -172,6 +180,7 @@
       paint();
       return;
     }
+    state.mode = "qr";
     notice("正在退出登录，稍等会重新出二维码。");
     /* 宿主脚本停 QQ、清登录态、重启 NeroNet 要几十秒。退出期间保持 busy，
        每 5 秒重新读取一次，等它真的变成未登录（或最多约 60 秒），
@@ -259,9 +268,35 @@
     scheduleQzonePoll();
   }
   /* ---- 账号密码登录（QQ 无接口只提示；空间走 ptlogin） ---- */
+  /* QQ 块布局与空间块一致，但 QQ 本体没有验证码/密码接口：
+     图框点击只刷新占位并说明不用验证码，不拿空间 ptlogin 验证码冒充。 */
+  $("qq-uin").addEventListener("input", () => {
+    $("qq-captcha").value = "";
+    $("qq-captcha-placeholder").textContent = "点这里出验证码";
+  });
+  $("qq-captcha-box").addEventListener("click", () => {
+    $("qq-captcha-placeholder").textContent = "不用验证码";
+    notice("QQ 本体不支持账号密码登录，验证码不用填，点「二维码」扫码。", true);
+  });
   $("qq-pw-login").addEventListener("click", () => {
+    if ($("qq-pw").hidden) {
+      state.mode = "pw"; paint(); $("qq-uin").focus(); return;
+    }
+    if (!$("qq-uin").value.trim() || !$("qq-password").value) {
+      notice("填 QQ 号和密码。", true); return;
+    }
     $("qq-password").value = "";
     notice("NeroNet 不支持 QQ 账号密码登录，只能扫码（或 VNC 进 QQ 窗口输）。密码没有发送。", true);
+  });
+  $("qq-qr-btn").addEventListener("click", () => {
+    if (state.info?.ready) {
+      notice("QQ 已登录，要换账号先点「退出登录」。", true); return;
+    }
+    state.mode = "qr"; paint();
+    if (!state.busy) void refreshQr("refresh");
+  });
+  $("qq-relogin-btn").addEventListener("click", () => {
+    state.mode = "pw"; paint(); $("qq-uin").focus();
   });
   /* 验证码行默认显示：右边是可点的占位图框，空着也能点。
      填完 QQ 号自动出验证码（停顿 800ms 才查，避免逐字打 ptlogin），

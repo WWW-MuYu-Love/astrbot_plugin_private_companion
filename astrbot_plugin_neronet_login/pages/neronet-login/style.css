@@ -1,7 +1,7 @@
 *{box-sizing:border-box}
 body{margin:0;padding:24px 16px;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f4f6f3;color:#1d241e}
 .card{max-width:440px;margin:0 auto;background:#fff;border:1px solid #dde5dc;border-radius:16px;padding:24px;box-shadow:0 8px 28px rgba(30,50,35,.08)}
-h1{margin:0 0 6px;font-size:20px}
+h1{margin:0 0 6px;font-size:20px;text-align:center}
 .sub{margin:0 0 18px;color:#5c6a5e;font-size:13px}
 .hint{margin:10px 0;color:#3c4a3f;font-size:14px;line-height:1.6}
 .qr{margin:14px 0;text-align:center}
@@ -24,7 +24,8 @@ button.danger{background:#b3382e;border-color:#b3382e;color:#fff}
 }
 .card + .card{margin-top:16px}
 
-#qz-actions{justify-content:center}
+#qq-actions,#qz-actions{justify-content:center}
+.pw[hidden],.row[hidden]{display:none}
 .pw{margin-top:20px;padding-top:16px;border-top:1px solid #dde5dc;display:flex;flex-direction:column;gap:8px}
 .pw input{appearance:none;border:1px solid #c9d6c9;border-radius:10px;padding:9px 12px;font-size:14px;background:#fff;color:#223026;width:100%}
 .captcha{display:flex;gap:8px;align-items:center}

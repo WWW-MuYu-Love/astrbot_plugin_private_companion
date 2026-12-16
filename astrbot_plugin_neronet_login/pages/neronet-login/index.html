@@ -5,24 +5,35 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <title>QQ 登录</title>
-<link rel="stylesheet" href="./style.css?v=20261217-password7">
+<link rel="stylesheet" href="./style.css?v=20261217-password9">
 </head>
 <body>
 <main class="card" aria-busy="true" id="card">
-  <h1>QQ 登录</h1>
-  <p class="sub">机器人 QQ 扫码登录（NeroNet），管聊天收发。</p>
+  <h1>QQ</h1>
+  <p class="sub">机器人 QQ 单独登录（NeroNet），管聊天收发。</p>
   <div id="body"><p class="hint" role="status">正在读取 QQ 登录状态…</p></div>
   <p class="notice" id="notice" hidden></p>
-  <div class="row" id="actions"></div>
   <div class="pw" id="qq-pw" hidden>
-    <p class="sub">账号密码登录（NeroNet 无此接口，QQ 只能扫码）</p>
+    <p class="sub">或账号密码登录（NeroNet 无此接口，QQ 只能扫码）</p>
     <input id="qq-uin" inputmode="numeric" autocomplete="off" placeholder="QQ 号">
     <input id="qq-password" type="password" autocomplete="off" placeholder="QQ 密码">
-    <button type="button" id="qq-pw-login">账号密码登录</button>
+    <div class="captcha" id="qq-captcha-row">
+      <input id="qq-captcha" autocomplete="off" placeholder="验证码">
+      <button type="button" class="captcha-box" id="qq-captcha-box" title="点击刷新验证码" aria-label="点击刷新验证码">
+        <img id="qq-captcha-img" alt="验证码" hidden>
+        <span id="qq-captcha-placeholder">点这里出验证码</span>
+      </button>
+    </div>
   </div>
+  <div class="row" id="qq-actions">
+    <button class="primary" type="button" id="qq-pw-login">登录</button>
+    <button type="button" id="qq-qr-btn">二维码</button>
+    <button type="button" id="qq-relogin-btn">重新登录</button>
+  </div>
+  <div class="row" id="actions" hidden></div>
 </main>
 <main class="card" aria-busy="true" id="qz-card">
-  <h1>QQ 空间登录</h1>
+  <h1>QQ空间</h1>
   <p class="sub">空间单独扫码，凭据写给陪伴插件读动态、点赞、发说说。</p>
   <div id="qz-body"><p class="hint" role="status">正在读取空间登录状态…</p></div>
   <p class="notice" id="qz-notice" hidden></p>
@@ -45,6 +56,6 @@
   </div>
 </main>
 <script src="/api/plugin/page/bridge-sdk.js" defer></script>
-<script src="./app.js?v=20261217-password7" defer></script>
+<script src="./app.js?v=20261217-password9" defer></script>
 </body>
 </html>
