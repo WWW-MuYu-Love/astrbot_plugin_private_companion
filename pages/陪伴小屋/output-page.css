@@ -992,4 +992,3 @@ html.has-work-dialog-open,html.has-work-dialog-open body{overflow:hidden}
   .output-reader-kbd-hint{display:none}
 }
 @media(max-width:520px){.output-nai-stage-body{grid-template-columns:minmax(0,1fr)}.output-nai-stage-canvas{max-width:168px;justify-self:center}}
-

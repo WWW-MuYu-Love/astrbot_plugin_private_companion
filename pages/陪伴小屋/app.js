@@ -10766,5 +10766,3 @@ window.addEventListener("companion:modules-ready", () => {
   warmSearchCatalogWhenIdle();
 }, {once: true});
 warmSearchCatalogWhenIdle();
-
-

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import pathlib
 import sys
 from collections.abc import Mapping
 from datetime import datetime
@@ -269,8 +270,14 @@ def _native_summary(controller, source) -> tuple[dict[str, Any] | None, bool]:
 
 def _game_ledger_summary() -> tuple[dict[str, Any] | None, bool]:
     # External game plugin keeps its own ledger; native service has no tracker.
-    roots = [os.environ.get("ASTRBOT_DATA_DIR", ""), "/AstrBot/data",
-             os.path.expanduser("~/astrbot/data")]
+    # 环境判断（通用移植）：先按本文件相对位置推数据根
+    # (plugins/<plugin>/astrbot_host/ -> data)，再退回环境变量/常见路径。
+    try:
+        _relative_root = str(pathlib.Path(__file__).resolve().parents[3])
+    except Exception:
+        _relative_root = ""
+    roots = [_relative_root, os.environ.get("ASTRBOT_DATA_DIR", ""),
+             "/AstrBot/data", os.path.expanduser("~/astrbot/data")]
     for root in roots:
         if not root:
             continue

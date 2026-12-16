@@ -2558,5 +2558,3 @@ window.CompanionConfigEditors = (() => {
 
   return {create, spec, searchEntries, sleepMuteBannerMarkup, focusSleepMuteCard, dependencyOf, sectionOfField, sectionIdsFor, collapsibleGroupIds, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
 })();
-
-

@@ -6110,5 +6110,3 @@ window.CompanionMaintenancePage = (() => {
 
   return {mount, unmount, formatCurrencyAmount, setMaintenanceView, selectSystemPrompt};
 })();
-
-
