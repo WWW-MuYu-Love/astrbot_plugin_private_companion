@@ -95,7 +95,8 @@ _ACCOUNT_OFFLINE_CODES = frozenset({"host_account_offline", "host_platform_unava
 _CONNECT_TIMEOUT_TYPES = frozenset({"ConnectTimeout", "PoolTimeout"})
 _CONNECT_FAILED_TYPES = frozenset({"ConnectError", "UnsupportedProtocol"})
 ACCOUNT_OFFLINE_DEFER_SECONDS = 15.0
-TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
+# 402 余额不足同样无正文产出，切换备用模型重试（后台任务也走备用）
+TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({402, 408, 429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
 BACKGROUND_FALLBACK_MIN_SECONDS = 5
 BACKGROUND_FALLBACK_RESERVE_SECONDS = 30
 BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
