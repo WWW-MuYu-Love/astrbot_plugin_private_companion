@@ -448,7 +448,13 @@
     const action = button.dataset.action;
     if (action === "login" && !state.busy) void refreshQr("login");
     else if (action === "refresh" && !state.busy) void refreshQr("refresh");
-    else if (action === "reload" && !state.busy) { if (state.info?.waiting) { state.mode = "qr"; paint(); void refreshQr("refresh"); } else void load(); }
+    else if (action === "reload" && !state.busy) {
+      if (state.info?.waiting) { state.mode = "qr"; paint(); void refreshQr("refresh"); }
+      else void (async () => {
+        await load();
+        if (!state.error) notice(state.info?.ready ? "QQ 已登录，状态已重新获取。" : "状态已重新获取。");
+      })();
+    }
     else if (action === "credentials" && !state.busy) void refreshCredentials();
     else if (action === "logout") { state.confirmLogout = true; paint(); }
     else if (action === "logout-cancel") { state.confirmLogout = false; paint(); }
