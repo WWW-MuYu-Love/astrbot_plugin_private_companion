@@ -32,7 +32,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.api.web import request
 
 PLUGIN_NAME = "astrbot_plugin_neronet_login"
-PLUGIN_VERSION = "1.2.4"
+PLUGIN_VERSION = "1.2.8"
 PREFIX = f"/{PLUGIN_NAME}"
 # 刷新凭据本插件自己经 OneBot 取（get_cookies/get_credentials），
 # 存本插件数据目录，并同步一份 qzone_cookie.txt 到 companion 数据目录，
@@ -93,7 +93,7 @@ class _Denied(Exception):
 @register(
     PLUGIN_NAME,
     "WWW-MuYu-Love",
-    "QQ 与 QQ 空间分开登录：NeroNet QQ 二维码/退出/凭据，ptlogin 空间二维码与账号密码。",
+    "QQ 与 QQ 空间分开登录：QQ 二维码/退出/凭据（NapCat/NeroNet 宿主 watcher 同步），ptlogin 空间二维码与账号密码。",
     PLUGIN_VERSION,
 )
 class NeroNetLoginPlugin(Star):
@@ -289,6 +289,30 @@ class NeroNetLoginPlugin(Star):
             "state": str(payload.get("state") or ""),
         }
 
+    def _napcat_status(self) -> dict[str, Any] | None:
+        """NapCat 宿主 watcher 同步的状态文件（新鲜才用，旧 NeroNet 路径保留兜底）。
+
+        watcher 在宿主侧经 NapCat WebUI 查登录状态、同步二维码进数据目录，
+        插件不持有 WebUI token。文件超过 20 秒没更新视为 watcher 不在跑。
+        """
+        for directory in self._sync_dirs():
+            try:
+                payload = json.loads(
+                    (directory / "napcat-status.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if time.time() - float(payload.get("ts") or 0) > 20:
+                continue
+            return {
+                "reachable": payload.get("reachable") is True,
+                "waiting": payload.get("waiting") is True,
+                "ready": payload.get("ready") is True,
+                "state": str(payload.get("state") or ""),
+            }
+        return None
+
     def _neronet_qr(self) -> dict[str, Any]:
         for candidate in self._qr_candidates():
             try:
@@ -310,7 +334,9 @@ class NeroNetLoginPlugin(Star):
     async def api_status(self) -> dict[str, Any]:
         try:
             self._require_operator()
-            result = await asyncio.to_thread(self._neronet_status)
+            result = await asyncio.to_thread(self._napcat_status)
+            if result is None:
+                result = await asyncio.to_thread(self._neronet_status)
             result.update(await asyncio.to_thread(self._neronet_qr))
             # 已登录且凭据文件缺失/超过 6 小时，顺手自己取一次，页面不再报错
             cred = self.data_root / "qzone-credential.json"
@@ -997,7 +1023,7 @@ class NeroNetLoginPlugin(Star):
         except _Denied as error:
             return _failed(error.code, error.reason)
         return _failed("qq_password_unsupported",
-                       "NeroNet 不支持 QQ 账号密码登录，只能扫码（或 VNC 进 QQ 窗口输）")
+                       "QQ 本体只支持扫码登录，账号密码没有发送")
 
     async def api_qzone_start(self) -> dict[str, Any]:
         try:

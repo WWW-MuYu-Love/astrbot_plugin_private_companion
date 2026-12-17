@@ -75,21 +75,21 @@
     if (state.error) {
       body = `<p class="hint">${escapeHTML(state.error)}</p>`;
     } else if (!info) {
-      body = `<p class="hint" role="status">正在读取 NeroNet 登录状态…</p>`;
+      body = `<p class="hint" role="status">正在读取 QQ 登录状态…</p>`;
     } else if (info.ready) {
       body = `<p class="hint">个人 QQ 已登录。</p>`;
     } else if (!info.reachable) {
-      body = `<p class="hint">NeroNet 状态暂时读不到，正在自动重试…</p>`;
+      body = `<p class="hint">QQ 状态暂时读不到，正在自动重试…</p>`;
     } else if (info.waiting) {
       body = state.mode === "qr"
         ? `<p class="hint">用手机 QQ 扫码登录机器人账号，勾选「下次登录无需手机确认」。码过期点「二维码」刷新。</p>`
           + (info.qr
-            ? `<p class="qr"><img alt="NeroNet QQ 登录二维码" src="${info.qr}" width="220" height="220"></p>`
+            ? `<p class="qr"><img alt="QQ 登录二维码" src="${info.qr}" width="220" height="220"></p>`
               + (info.qr_at ? `<p class="qr-at">二维码生成于 ${escapeHTML(clock(info.qr_at))}，码过期点「二维码」刷新。</p>` : "")
             : `<p class="hint" role="status">二维码还没同步过来，稍等几秒或点「二维码」刷新。</p>`)
         : `<p class="hint">QQ 还没登录，点「二维码」扫码。</p>`;
     } else {
-      body = `<p class="hint">NeroNet 状态：${escapeHTML(info.state || "未知")}。</p>`;
+      body = `<p class="hint">QQ 状态：${escapeHTML(info.state || "未知")}。</p>`;
     }
     $("body").innerHTML = body;
     /* 与空间块一致：点「二维码」隐藏账号密码框显示二维码；
@@ -106,7 +106,7 @@
     let actions = `<button type="button" data-action="reload" ${dis}>重新获取</button>`;
     actions += `<button type="button" data-action="credentials" ${readyDis}>${busy && state.action === "credentials" ? "正在刷新…" : "刷新凭据"}</button>`;
     actions += state.confirmLogout
-      ? `<button class="danger" type="button" data-action="logout-confirm" ${dis}>${busy ? "正在退出…" : "确认退出，空间会断开"}</button>`
+      ? `<button class="danger" type="button" data-action="logout-confirm" ${dis}>${busy ? "正在退出…" : "确定"}</button>`
         + `<button type="button" data-action="logout-cancel" ${dis}>取消</button>`
       : `<button type="button" data-action="logout" ${readyDis}>退出登录</button>`;
     $("actions").innerHTML = actions;
@@ -289,7 +289,7 @@
       notice("填 QQ 号和密码。", true); return;
     }
     $("qq-password").value = "";
-    notice("NeroNet 不支持 QQ 账号密码登录，只能扫码（或 VNC 进 QQ 窗口输）。密码没有发送。", true);
+    notice("QQ 本体只支持扫码登录，密码没有发送。", true);
   });
   $("qq-qr-btn").addEventListener("click", () => {
     if (state.info?.ready) {
