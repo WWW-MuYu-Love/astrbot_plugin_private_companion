@@ -29,7 +29,7 @@ window.CompanionReplyPage = (() => {
     group_auto_quote_policy: {auto: "自动按场景决定", probabilistic: "概率引用", always: "总是引用", never: "从不自动引用"},
     private_interrupt_mode: {text_only: "仅打断纯文字回复（默认）", all: "允许打断全部回复", off: "关闭回复中打断"},
     group_air_guard_mode: {prompt_hint: "温和提示", hard_debt: "硬节奏防话痨"},
-    reply_quote_policy: {classic: "经典引用", smart_gap: "智能距离引用"},
+    reply_quote_policy: {classic: "经典引用", smart_gap: "智能距离引用", probabilistic: "自然距离引用"},
     group_debounce_preset: {
       off: "关闭防抖 · 逐条响应",
       standard: "标准合并 · 推荐（默认）",
@@ -341,7 +341,7 @@ window.CompanionReplyPage = (() => {
       forward_message_adaptation_enabled: "关闭后不展开合并转发中的节点内容、媒体和阅读提示。",
       component_order: "用上下箭头调整顺序；留空时使用平台与回复组件的自然顺序。",
       reply_quote_enabled: "仅引用本轮已固定的触发消息；不会搜索或引用其他会话。",
-      reply_quote_policy: "智能距离引用会优先在消息已被其他发言隔开或回复等待较久时加上引用。",
+      reply_quote_policy: "智能距离引用会优先在消息已被其他发言隔开或回复等待较久时加上引用；自然距离引用按楼层与间隔灵活决定。",
       reply_quote_group_enabled: "关闭后只影响群聊，不改变私聊引用设置。",
       reply_quote_first_part_only: "开启后，拆成多段时只在第一段附上引用。",
       reply_quote_skip_chars: "回复去空白后不超过此字数时不附引用；0 表示不跳过。",
@@ -727,7 +727,7 @@ window.CompanionReplyPage = (() => {
       group_auto_quote_policy: ["群聊自动引用", "概率引用", "群引用策略", "auto_quote", "group_auto_quote_policy", "runtime.group_auto_quote_policy"],
       private_interrupt_mode: ["私聊打断", "私聊插话打断", "打断回复", "回复中打断", "private_interrupt_mode"],
       group_air_guard_mode: ["读空气", "防话痨", "硬节奏防话痨", "温和提示"],
-      reply_quote_policy: ["智能引用", "智能距离引用", "按距离引用"],
+      reply_quote_policy: ["智能引用", "智能距离引用", "自然距离引用", "按距离引用"],
       model_failure_notice: [
         "兜底文案", "模型失败", "失联回复", "故障兜底", "防OOC", "破功", "model_failure_notice",
       ],
