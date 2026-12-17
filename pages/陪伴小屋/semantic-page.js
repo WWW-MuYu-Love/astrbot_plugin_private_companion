@@ -2076,7 +2076,7 @@ window.CompanionSemanticPage = (() => {
   }
   async function importFiles(files) {
     if(busy||!current())return;
-    const selected=files.slice(0,150),omitted=Math.max(0,files.length-selected.length);
+    const selected=files.slice(0,500),omitted=Math.max(0,files.length-selected.length);
     const ticket=++generation;let created=0,duplicates=0,failed=omitted,lastError="";
     busy=true;message="正在导入表情素材 0/"+selected.length+"…";render();
     let processed=0;
@@ -2101,7 +2101,7 @@ window.CompanionSemanticPage = (() => {
     const parts=[];
     if(created)parts.push("新增 "+created+" 张");
     if(duplicates)parts.push("重复跳过 "+duplicates+" 张");
-    if(failed)parts.push("失败 "+failed+" 张"+(omitted?"（超出每批 150 张）":""));
+    if(failed)parts.push("失败 "+failed+" 张"+(omitted?"（超出每批 500 张）":""));
     if(created)parts.push("可点「批量识别待补全」补全空白字段");
     busy=false;message=parts.join("，")||"没有可导入的图片";
     if(failed&&lastError&&!created&&!duplicates)message=localized({code:lastError},"批量导入失败，请检查图片格式和大小。");
