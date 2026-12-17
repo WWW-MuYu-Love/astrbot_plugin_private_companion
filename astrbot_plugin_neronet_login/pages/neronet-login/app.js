@@ -9,7 +9,7 @@
   const escapeHTML = (value) => String(value ?? "").replace(/[&<>\"']/g,
     (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const state = {info: null, busy: false, action: "", error: "", confirmLogout: false, mode: ""};
-  const qz = {info: null, busy: false, qr: "", qrAt: 0, mode: "", confirmLogout: false, action: ""};
+  const qz = {info: null, busy: false, qr: "", qrAt: 0, mode: "", confirmLogout: false, action: "", knownLoggedIn: false};
   let bridge = null;
   let pollTimer = null;
   let qzTimer = null;
@@ -200,12 +200,17 @@
   function paintQzone() {
     const info = qz.info;
     const st = info?.state || "idle";
+    if (st === "success" || st === "logged_in" || info?.credential_ready) qz.knownLoggedIn = true;
+    /* 已登录不显示二维码：只有明确点「二维码」(mode=qr)重登才出码，
+       刷新凭据/重新获取时轮询回 waiting 也不能把旧码闪出来。 */
+    const showQr = (st === "waiting" || st === "scanned")
+      && (!qz.knownLoggedIn || qz.mode === "qr");
     let body = "";
-    if (st === "waiting" || st === "scanned") {
+    if (showQr) {
       body = `<p class="hint">${st === "scanned" ? "已扫码，在手机上确认登录。" : "用机器人 QQ 扫码登录空间。"}</p>`
         + (qz.qr ? `<p class="qr"><img alt="QQ 空间登录二维码" src="${qz.qr}" width="220" height="220"></p>`
           + (qz.qrAt ? `<p class="qr-at">二维码生成于 ${escapeHTML(clock(qz.qrAt))}，过期点「刷新二维码」。</p>` : "") : "");
-    } else if (st === "success" || st === "logged_in" || info?.credential_ready) {
+    } else if (st === "success" || st === "logged_in" || info?.credential_ready || qz.knownLoggedIn) {
       body = `<p class="hint">空间已登录${info.uin_masked ? `（${escapeHTML(info.uin_masked)}）` : ""}，凭据已写给陪伴。`
         + (info.feed_ok ? "动态接口验证通过。" : "刷新页面仍保持登录。") + `</p>`;
     } else if (st === "expired") {
@@ -219,7 +224,10 @@
       body = `<p class="hint">空间还没登录，点「二维码」扫码。</p>`;
     }
     $("qz-body").innerHTML = body;
-    const qzLoggedIn = st === "success" || st === "logged_in" || Boolean(info?.credential_ready);
+    const qzLoggedIn = st === "success" || st === "logged_in" || Boolean(info?.credential_ready) || qz.knownLoggedIn;
+    /* 已登录不显示账号密码框：状态轮询偶尔只回 waiting/expired
+       不带 credential_ready，也不能误判未登录把表单闪出来；
+       只有点「登录/重新登录」(mode=pw) 才显示。 */
     $("qz-pw").hidden = qz.mode === "qr" || (qzLoggedIn && qz.mode !== "pw");
     $("qz-card").setAttribute("aria-busy", String(qz.busy));
     $("qz-qr-btn").disabled = qz.busy;
@@ -243,9 +251,13 @@
   async function pollQzone() {
     const result = await fetchApi("GET", "qzone-status");
     if (result.ok) {
+      if (qz.knownLoggedIn && result.data && !("credential_ready" in result.data)) {
+        result.data = {...result.data, credential_ready: true};
+      }
       qz.info = result.data;
+      if (result.data?.state === "logged_in" || result.data?.credential_ready) qz.qr = "";
       if (result.data?.state === "success") {
-        qz.qr = "";
+        qz.qr = ""; qz.mode = "";
         qzNotice("空间登录成功，凭据已刷新。");
         void load();
       }
@@ -404,11 +416,13 @@
 
   $("qz-reget-btn").addEventListener("click", async () => {
     qz.confirmLogout = false;
+    if (qz.knownLoggedIn) { qz.mode = ""; paintQzone(); }
     await pollQzone();
     qzNotice(qz.info?.credential_ready ? "空间已登录，状态已重新获取。" : "状态已重新获取。");
   });
   $("qz-cred-btn").addEventListener("click", async () => {
-    qz.confirmLogout = false; qz.busy = true; qz.action = "credentials"; paintQzone();
+    qz.confirmLogout = false; if (qz.knownLoggedIn) qz.mode = "";
+    qz.busy = true; qz.action = "credentials"; paintQzone();
     const result = await fetchApi("POST", "qzone-refresh-credentials", {});
     qz.busy = false; qz.action = "";
     if (!result.ok) { qzNotice(result.error?.message || "刷新凭据没完成。", true); paintQzone(); return; }
@@ -423,7 +437,7 @@
     const result = await fetchApi("POST", "qzone-logout", {});
     qz.busy = false; qz.action = "";
     if (!result.ok) { qzNotice(result.error?.message || "退出没完成。", true); paintQzone(); return; }
-    qz.info = {state: "idle", credential_ready: false};
+    qz.info = {state: "idle", credential_ready: false}; qz.knownLoggedIn = false;
     qz.qr = ""; qz.mode = "pw"; paintQzone();
     qzNotice("已退出 QQ空间，凭据已清除。QQ 本体不受影响。");
   });

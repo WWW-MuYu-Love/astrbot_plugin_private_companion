@@ -659,7 +659,8 @@ class NeroNetLoginPlugin(Star):
             cred = self._qzone_credential_state()
             return cred if cred["credential_ready"] else {"state": "expired"}
         if time.time() - session["last_poll"] < 1.5:
-            return {"state": session["state"]}
+            return {"state": session["state"],
+                    "credential_ready": self._qzone_credential_state()["credential_ready"]}
         session["last_poll"] = time.time()
         params = {
             "u1": "https://user.qzone.qq.com/",
@@ -676,7 +677,8 @@ class NeroNetLoginPlugin(Star):
                 "utf-8", "replace")
         except Exception as error:
             logger.warning("[NeroNetLogin] 空间扫码轮询失败: %s", error)
-            return {"state": session["state"]}
+            return {"state": session["state"],
+                    "credential_ready": self._qzone_credential_state()["credential_ready"]}
         parts = re.findall(r"'([^']*)'", text)
         code = parts[0] if parts else ""
         if code == "66":
@@ -693,7 +695,8 @@ class NeroNetLoginPlugin(Star):
             cred = self._qzone_credential_state()
             if cred["credential_ready"]:
                 return cred
-        return {"state": session["state"]}
+        return {"state": session["state"],
+                "credential_ready": self._qzone_credential_state()["credential_ready"]}
 
     def _finish_qzone_login(self, session, redirect_url):
         opener, jar = session["opener"], session["jar"]
