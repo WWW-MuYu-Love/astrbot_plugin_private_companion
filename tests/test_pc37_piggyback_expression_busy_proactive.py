@@ -200,15 +200,16 @@ class ExpressionFeedbackPiggybackTests(unittest.TestCase):
         }, allowed_evidence=allowed, now=NOW, allowed_signal_ids={self.signal_id})
         self.assertEqual(len(with_fb.rule_feedback), 1)
         self.assertEqual(with_fb.rule_feedback[0].signal_id, self.signal_id)
-        # Invalid evidence handle is rejected.
-        with self.assertRaises(ValueError):
-            self_review.parse_output({
-                "summary": "复盘",
-                "guidance": [],
-                "rule_feedback": [
-                    {"signal_id": self.signal_id, "verdict": "negative", "evidence_handle": "reply:missing"},
-                ],
-            }, allowed_evidence=allowed, now=NOW, allowed_signal_ids={self.signal_id})
+        # Invalid evidence handle is dropped individually instead of rejecting the whole review.
+        dropped_fb = self_review.parse_output({
+            "summary": "复盘",
+            "guidance": [],
+            "rule_feedback": [
+                {"signal_id": self.signal_id, "verdict": "negative", "evidence_handle": "reply:missing"},
+            ],
+        }, allowed_evidence=allowed, now=NOW, allowed_signal_ids={self.signal_id})
+        self.assertEqual(dropped_fb.summary, "复盘")
+        self.assertEqual(dropped_fb.rule_feedback, ())
 
 
 class SelfReviewPiggybackEndToEndTests(HostFixture, unittest.IsolatedAsyncioTestCase):
@@ -355,13 +356,19 @@ class BusyGateInterruptibilityTests(unittest.TestCase):
             now=NOW, settings=settings,
         )
         self.assertFalse(ctx_free["busy"])
-        # 4. Legacy/manual plan without interruptibility falls back to keywords.
-        ctx_legacy = busy_gate.busy_context(self._plan(title="项目会议"), now=NOW, settings=settings)
+        # 4. Legacy/manual plan without interruptibility falls back to user-configured keywords when set.
+        legacy_settings = busy_gate.Settings.from_values({
+            **busy_gate.DEFAULTS,
+            "busy_reply_gate_enabled": True,
+            "busy_activity_keywords": '["会议"]',
+            "busy_urgent_keywords": '["救命"]',
+        })
+        ctx_legacy = busy_gate.busy_context(self._plan(title="项目会议"), now=NOW, settings=legacy_settings)
         self.assertTrue(ctx_legacy["busy"])
         # 5. Deterministic urgent/command/management bypasses ALWAYS remain 0.0!
         for text in ("救命，我受伤了", "/状态", "陪伴设置"):
             self.assertEqual(
-                busy_gate.defer_seconds(settings, now=NOW, busy=ctx_eat_meet, text=text),
+                busy_gate.defer_seconds(legacy_settings, now=NOW, busy=ctx_eat_meet, text=text),
                 0.0, text,
             )
 

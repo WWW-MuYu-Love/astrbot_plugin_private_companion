@@ -30,6 +30,24 @@ from tests.test_management_access import NOW
 
 
 class DecoupledPokePolicyUnitTests(unittest.TestCase):
+    def test_host_schema_defaults_and_back_only_switch_load_at_startup(self):
+        import json
+        from pathlib import Path
+
+        schema = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        fields = json.loads(schema.read_text(encoding="utf-8-sig"))["poke"]["items"]
+        defaults = {key: spec["default"] for key, spec in fields.items() if "default" in spec}
+        self.assertFalse(PokePolicy.parse(defaults).super_poke_back_only_enabled)
+        combo = {**defaults, "enabled": True, "back_probability": 1.0,
+                 "super_poke_enabled": True, "super_poke_probability": 1.0}
+        back_only = PokeDecision.from_action("poke_back_only")
+        self.assertFalse(PokePolicy.parse(combo).should_super_poke("test", decision=back_only))
+        policy = PokePolicy.parse({**combo, "super_poke_back_only_enabled": True})
+        self.assertTrue(policy.should_super_poke("test", decision=back_only))
+        self.assertFalse(policy.should_super_poke("test", decision=PokeDecision.from_action("reply_only")))
+        with self.assertRaises(ValueError):
+            PokePolicy.parse({"super_poke_back_only_enabled": "false"})
+
     def test_defaults_and_enum_validation(self):
         policy = PokePolicy.parse(None)
         self.assertEqual(policy.poke_response_mode, DEFAULT_POKE_RESPONSE_MODE)
@@ -201,6 +219,71 @@ class LayaPokeClientAndServiceTests(unittest.IsolatedAsyncioTestCase):
             gate = await service2.classify_poke_context_gate({"recent_context": "[12:00] 群友: 你在吗"})
             self.assertEqual(gate["status"], "ok")
             self.assertTrue(gate["should_join"])
+
+    async def test_laya_dual_head_poke_decision_single_rtt_and_partial_fallback(self):
+        with TemporaryDirectory(prefix="laya-poke-dual-") as directory:
+            store = LayaSettingsStore(Path(directory))
+            store.update(
+                store.read()["revision"],
+                {
+                    "enabled": True,
+                    "mode": "remote",
+                    "endpoint": "https://laya.example.test/v1/systemone",
+                },
+            )
+            posted: list[tuple[str, dict]] = []
+
+            class _DualHeadClient(LayaDecisionClient):
+                async def _post(self, model_state: str, questions: dict, *, timeout_seconds=None) -> str:
+                    posted.append((model_state, questions))
+                    return json.dumps({
+                        "answers": {
+                            "poke_action": {"type": "choice", "choice": "reply_and_poke_back"},
+                            "poke_back_intensity": {"type": "choice", "choice": "super_burst"},
+                        }
+                    })
+
+            service = LayaDecisionService(store, client_factory=_DualHeadClient)
+            res = await service.classify_poke_action({
+                "scope_kind": "private",
+                "poker_is_core": True,
+                "relationship_tier": "core",
+                "recent_poke_count": 3,
+                "recent_scope_poke_count": 3,
+                "super_poke_enabled": True,
+                "super_poke_cooldown_ready": True,
+                "recent_chat_atmosphere": "对方: 在干嘛呀 | 我: 刚泡完茶",
+                "role_state_summary": {"mood": "开心", "energy": 88, "busy": "空闲"},
+            })
+            self.assertEqual(len(posted), 1, "dual-head classification must complete in a single RTT")
+            self.assertEqual(set(posted[0][1].keys()), {"poke_action", "poke_back_intensity"})
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["poke_action"], "reply_and_poke_back")
+            self.assertEqual(res["poke_back_intensity"], "super_burst")
+            self.assertTrue(res["intensity_from_semantic"])
+            state_doc = json.loads(posted[0][0])
+            self.assertEqual(state_doc["facts"]["poke_context"]["relationship_tier"], "core")
+            self.assertEqual(state_doc["facts"]["poke_context"]["super_poke_cooldown_ready"], True)
+            self.assertIn("刚泡完茶", state_doc["facts"]["poke_context"]["recent_chat_atmosphere"])
+
+            # Legacy single-head server response still parses action cleanly via allow_partial=True.
+            class _LegacySingleHeadClient(LayaDecisionClient):
+                async def _post(self, model_state: str, questions: dict, *, timeout_seconds=None) -> str:
+                    return json.dumps({
+                        "answers": {
+                            "poke_action": {"type": "choice", "choice": "poke_back_only"},
+                        }
+                    })
+
+            legacy_service = LayaDecisionService(store, client_factory=_LegacySingleHeadClient)
+            legacy_res = await legacy_service.classify_poke_action({
+                "scope_kind": "private",
+                "super_poke_enabled": True,
+            })
+            self.assertEqual(legacy_res["status"], "ok")
+            self.assertEqual(legacy_res["poke_action"], "poke_back_only")
+            self.assertEqual(legacy_res["poke_back_intensity"], "normal")
+            self.assertFalse(legacy_res["intensity_from_semantic"])
 
 
 class DecoupledPokeHostIntegrationTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
