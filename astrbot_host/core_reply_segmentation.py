@@ -2,7 +2,9 @@
 
 import ast
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 import copy
 from dataclasses import fields, is_dataclass, replace
 import inspect
@@ -59,6 +61,13 @@ from .core_reply import (
 from .core_reply_presentation import (
     core_reply_presentation, has_reply_body, mark_presented, note_removed_text, present_text_parts,
     strip_internal_expression_message, strip_plaintext_tool_calls,
+)
+from .core_reply_steering import (
+    SteeringInterruptedError,
+    claim_steering_first_bubble,
+    get_steering_handle,
+    is_steering_aborted,
+    iter_stream_with_steering,
 )
 from .core_reply_voice import (
     cancel_core_voice_segment_prefetch,
@@ -492,11 +501,6 @@ def prepare_core_reply_segmentation(event):
         message = unwrap_core_forward_node(event, message)
         from .core_reply_reaction_delivery import capture_core_reaction_intent
         capture_core_reaction_intent(event, message)
-        from .core_reply_voice import (
-            cancel_core_voice_segment_prefetch,
-            capture_core_voice_message,
-            init_core_voice_segment_prefetch,
-        )
         message = capture_core_voice_message(event, message)
         from .core_reply_idempotency import (
             evaluate_completed_turn_suppression,
@@ -516,18 +520,27 @@ def prepare_core_reply_segmentation(event):
                 return None
         if (prepared.get("channel") == "private" and is_core_reply_stream(event)
                 and not core.get("_buffered_stream_delivering")):
+            if not claim_steering_first_bubble(event):
+                state["stopped"] = True
+                return None
             try:
                 return await state["send"](mark_native_tool_checked(message), *args, **kwargs)
             except BaseException:
                 state["stopped"] = True
                 raise
         if _contains_native_voice(event, message):
+            if not claim_steering_first_bubble(event):
+                state["stopped"] = True
+                return None
             try:
                 return await state["send"](mark_native_tool_checked(message), *args, **kwargs)
             except BaseException:
                 state["stopped"] = True
                 raise
         if getattr(message, MARKED, False):
+            if not claim_steering_first_bubble(event):
+                state["stopped"] = True
+                return None
             try:
                 return await state["send"](mark_native_tool_checked(message), *args, **kwargs)
             except BaseException:
@@ -549,6 +562,9 @@ def prepare_core_reply_segmentation(event):
                 message = _unspoken_components(core, message)
                 if message is None:
                     state["sent"] += 1
+                    return None
+                if not claim_steering_first_bubble(event):
+                    state["stopped"] = True
                     return None
                 result = await state["send"](mark_native_tool_checked(message), *args, **kwargs)
                 if core["send_attempts"] > attempts:
@@ -891,10 +907,6 @@ def _effective_streaming_preference(core, prepared) -> bool | None:
     return None
 
 
-def _effective_streaming_enabled(core, prepared) -> bool:
-    return _effective_streaming_preference(core, prepared) is True
-
-
 def inspect_provider_streaming_safety(astrbot_context, *, umo=None, tools_attached: bool = True) -> dict:
     """Inspect whether the active provider can safely accept forced streaming with tools."""
     provider = _resolve_active_provider(astrbot_context, umo=umo)
@@ -1082,6 +1094,75 @@ def _group_under_concurrent_pressure(event):
         return False
 
 
+class _GroupPartTimeline:
+    """Per-group cross-turn send serialization timeline."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+
+    async def wait_gap(self, gap: float) -> None:
+        if gap > 0:
+            await asyncio.sleep(gap)
+
+
+_GROUP_PART_TIMELINES: OrderedDict[tuple[int, str], _GroupPartTimeline] = OrderedDict()
+_MAX_GROUP_PART_TIMELINES = 256
+
+
+def _group_part_timeline(event) -> _GroupPartTimeline | None:
+    umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+    if not umo:
+        return None
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = 0
+    key = (loop_id, umo)
+    timeline = _GROUP_PART_TIMELINES.get(key)
+    if timeline is not None:
+        _GROUP_PART_TIMELINES.move_to_end(key)
+        return timeline
+    timeline = _GroupPartTimeline()
+    _GROUP_PART_TIMELINES[key] = timeline
+    while len(_GROUP_PART_TIMELINES) > _MAX_GROUP_PART_TIMELINES:
+        _GROUP_PART_TIMELINES.popitem(last=False)
+    return timeline
+
+
+@asynccontextmanager
+async def _part_pacing(event, core, state, part):
+    text = sent_core_text(part)
+    if not state["sent"]:
+        yield
+        return
+    gap = (
+        0.0
+        if _group_under_concurrent_pressure(event)
+        else part_gap_seconds(state["settings"], text, (core["prepared"].get("event_id"), state["sent"]))
+    )
+    if core["prepared"].get("channel") == "group":
+        receipt = core.get("_voice_text_receipt")
+        timeline = getattr(receipt, "timeline", None) if receipt is not None else None
+        if timeline is None:
+            timeline = _group_part_timeline(event)
+        if timeline is not None and text.strip():
+            async with timeline.lock:
+                if gap:
+                    await timeline.wait_gap(gap)
+                yield
+            return
+    if gap:
+        signal = core.get("_private_input_signal")
+        if signal is None:
+            await asyncio.sleep(gap)
+        else:
+            try:
+                await asyncio.wait_for(signal.wait(), timeout=gap)
+            except TimeoutError:
+                pass
+    yield
+
+
 async def _send_part(event, state, part, args=(), kwargs=None):
     from .core_reply import private_reply_interrupted
 
@@ -1091,30 +1172,22 @@ async def _send_part(event, state, part, args=(), kwargs=None):
             state["stopped"] = True
         return None
     try:
-        if state["sent"] and not _group_under_concurrent_pressure(event):
-            gap = part_gap_seconds(state["settings"], sent_core_text(part),
-                                   (core["prepared"].get("event_id"), state["sent"]))
-            if gap:
-                signal = core.get("_private_input_signal")
-                if signal is None:
-                    await asyncio.sleep(gap)
-                else:
-                    try:
-                        await asyncio.wait_for(signal.wait(), timeout=gap)
-                    except TimeoutError:
-                        pass
         from .core_reply import _message_has_media
-        if private_reply_interrupted(core, has_media=_message_has_media(part)):
-            state["stopped"] = True
-            return None
-        attempts = core["send_attempts"]
-        sent_before = state["sent"]
-        core["_memory_segment_handled_by_seg"] = True
-        try:
-            with managed_core_delivery(event):
-                result = await state["send"](part, *args, **(kwargs or {}))
-        finally:
-            core.pop("_memory_segment_handled_by_seg", None)
+        async with _part_pacing(event, core, state, part):
+            if private_reply_interrupted(core, has_media=_message_has_media(part)):
+                state["stopped"] = True
+                return None
+            if not claim_steering_first_bubble(event):
+                state["stopped"] = True
+                return None
+            attempts = core["send_attempts"]
+            sent_before = state["sent"]
+            core["_memory_segment_handled_by_seg"] = True
+            try:
+                with managed_core_delivery(event):
+                    result = await state["send"](part, *args, **(kwargs or {}))
+            finally:
+                core.pop("_memory_segment_handled_by_seg", None)
     except BaseException:
         # RespondStage catches send failures per component. A later component
         # must not continue after authorization denial or an unknown send.
@@ -1272,11 +1345,6 @@ def core_stream_requires_buffering(event):
     return False
 
 
-_STREAM_VOICE_TAG_RE = re.compile(
-    rf"{VOICE_PROTOCOL_LT}\s*(?P<close>/?)\s*(?P<name>{VOICE_TAG_NAME_PATTERN})"
-    rf"(?P<attrs>(?:\s+[^<>＜＞]*?)?)\s*(?P<self>/?)\s*{VOICE_PROTOCOL_GT}",
-    re.I,
-)
 _STREAM_REPLY_TARGET_TAG_RE = re.compile(
     rf"(?<!<){VOICE_PROTOCOL_LT}\s*(?P<close>/)?\s*(?P<name>{REPLY_TARGET_TAG_NAME})"
     rf"(?=$|[^A-Za-z0-9_-])(?P<attrs>[^<>＜＞]*?)(?P<self>/)?\s*{VOICE_PROTOCOL_GT}",
@@ -1931,20 +1999,30 @@ async def send_managed_core_stream(event, generator):
         # tool calls running inside the agent loop route through external_tool_send.
         core["delivery_guard_active"] = False
     try:
+        steering_handle = get_steering_handle(event)
         if core_stream_requires_buffering(event) or state is None:
             buffered = None
-            async for chunk in generator:
-                if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
-                    continue
-                if isinstance(chunk, str):
-                    chunk = MessageChain(chain=[Plain(chunk)])
-                if not isinstance(chunk, MessageChain):
-                    continue
-                if buffered is None:
-                    derive = getattr(chunk, "derive", None)
-                    buffered = derive(list(chunk.chain)) if callable(derive) else MessageChain(chain=list(chunk.chain))
-                else:
-                    buffered.chain.extend(chunk.chain)
+            try:
+                async for chunk in iter_stream_with_steering(generator, steering_handle):
+                    if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
+                        continue
+                    if isinstance(chunk, str):
+                        chunk = MessageChain(chain=[Plain(chunk)])
+                    if not isinstance(chunk, MessageChain):
+                        continue
+                    if buffered is None:
+                        derive = getattr(chunk, "derive", None)
+                        buffered = derive(list(chunk.chain)) if callable(derive) else MessageChain(chain=list(chunk.chain))
+                    else:
+                        buffered.chain.extend(chunk.chain)
+            except SteeringInterruptedError:
+                if state is not None:
+                    state["stopped"] = True
+                if isinstance(core, dict):
+                    core["_steering_interrupted"] = True
+                    if core.get("_steering_propagate_interrupt"):
+                        raise
+                return None
             if buffered is None or not buffered.chain:
                 return None
             squash = getattr(buffered, "squash_plain", None)
@@ -1970,6 +2048,10 @@ async def send_managed_core_stream(event, generator):
             if not isinstance(voice_policy, VoiceReplyPolicy):
                 buffered = _strip_stray_voice_markup_chain(buffered)
             if buffered is None or not has_reply_body(getattr(buffered, "chain", ())):
+                return None
+            if not claim_steering_first_bubble(event):
+                if state is not None:
+                    state["stopped"] = True
                 return None
             # Core streaming can bypass decorators; arm segmentation and the
             # delivery guard strictly around sending the buffered final reply.
@@ -2068,7 +2150,7 @@ async def send_managed_core_stream(event, generator):
             total_parts = len(parts)
             with managed_core_delivery(event):
                 for idx, body in enumerate(parts):
-                    if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
+                    if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core) or is_steering_aborted(event):
                         state["stopped"] = True
                         break
                     chain = MessageChain(chain=[Plain(body)])
@@ -2154,8 +2236,8 @@ async def send_managed_core_stream(event, generator):
                     await publish(text_stream.feed(payload), final=False)
 
         try:
-            async for chunk in generator:
-                if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
+            async for chunk in iter_stream_with_steering(generator, steering_handle):
+                if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core) or is_steering_aborted(event):
                     state["stopped"] = True
                     break
                 if getattr(chunk, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
@@ -2174,7 +2256,7 @@ async def send_managed_core_stream(event, generator):
                         text_stream = TextSegmentStream(policy)
                         with managed_core_delivery(event):
                             await _send_part(event, state, MessageChain(chain=[component]))
-            if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core)):
+            if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core) or is_steering_aborted(event)):
                 routed_tail = protocol.finish_routed()
                 if routed_tail:
                     await consume_routed(routed_tail)
@@ -2289,21 +2371,62 @@ async def send_managed_core_stream(event, generator):
                                 **({"repair_fn": only_repair_fn} if callable(only_repair_fn) else {}),
                             }
                         else:
-                            slot_specs = tuple(built_specs) if len(built_specs) >= 2 else ()
                             normalized_visible = re.sub(
                                 r"\s*" + re.escape(LLM_SEGMENT_MARKER) + r"\s*",
                                 "\n",
                                 protocol.visible_text or "",
                             ).strip()
-                            voice_spec = {
-                                "visible_text": normalized_visible,
-                                "spans": spans,
-                                "singing": bool(singsing and protocol.voice_singing),
-                                "renderer": renderer,
-                                "delivery": delivery,
-                                "slot_specs": slot_specs,
-                                **({"repair_fn": repair_fn} if callable(repair_fn) else {}),
-                            }
+                            if len(built_specs) >= 2:
+                                from .core_reply_outbound import reconcile_multitarget_voice_specs
+                                reconciled = reconcile_multitarget_voice_specs(
+                                    event,
+                                    built_specs,
+                                    fallback_visible_text=normalized_visible,
+                                    fallback_spans=spans,
+                                    fallback_singing=bool(singsing and protocol.voice_singing),
+                                )
+                                if isinstance(reconciled, Mapping) and reconciled.get("drop_voice"):
+                                    voice_spec = None
+                                elif isinstance(reconciled, Mapping):
+                                    rec_vis = str(reconciled.get("visible_text") or "")
+                                    rec_spans = tuple(reconciled.get("spans") or ())
+                                    rec_repair_fn = repair_fn
+                                    if callable(repair_fn) and not reconciled.get("slot_specs"):
+                                        if not rec_spans or _whole_spans_need_language_repair(rec_spans, voice_policy):
+                                            rec_repair_fn = lambda _v=rec_vis, _fn=repair_fn: _fn(_v)
+                                        else:
+                                            rec_repair_fn = None
+                                    voice_spec = {
+                                        "visible_text": rec_vis,
+                                        "spans": rec_spans,
+                                        "singing": bool(reconciled.get("singing", False)),
+                                        "renderer": renderer,
+                                        "delivery": delivery,
+                                        "slot_specs": tuple(reconciled.get("slot_specs") or ()),
+                                        **({"quote_msg_id": reconciled["quote_msg_id"]} if reconciled.get("quote_msg_id") else {}),
+                                        **({"slot_context": reconciled["slot_context"]} if isinstance(reconciled.get("slot_context"), Mapping) else {}),
+                                        **({"repair_fn": rec_repair_fn} if callable(rec_repair_fn) else {}),
+                                    }
+                                else:
+                                    voice_spec = {
+                                        "visible_text": normalized_visible,
+                                        "spans": spans,
+                                        "singing": bool(singsing and protocol.voice_singing),
+                                        "renderer": renderer,
+                                        "delivery": delivery,
+                                        "slot_specs": tuple(built_specs),
+                                        **({"repair_fn": repair_fn} if callable(repair_fn) else {}),
+                                    }
+                            else:
+                                voice_spec = {
+                                    "visible_text": normalized_visible,
+                                    "spans": spans,
+                                    "singing": bool(singsing and protocol.voice_singing),
+                                    "renderer": renderer,
+                                    "delivery": delivery,
+                                    "slot_specs": (),
+                                    **({"repair_fn": repair_fn} if callable(repair_fn) else {}),
+                                }
 
                 deliver_reaction = False
                 if sent_any_text:
@@ -2367,6 +2490,12 @@ async def send_managed_core_stream(event, generator):
                         if callable(deliver_deferred):
                             with managed_core_delivery(event):
                                 await deliver_deferred()
+        except SteeringInterruptedError:
+            state["stopped"] = True
+            core["_steering_interrupted"] = True
+            if core.get("_steering_propagate_interrupt"):
+                raise
+            return None
         finally:
             core.pop("_async_post_text_delivery", None)
             core.pop("_voice_async_whole_deferred", None)

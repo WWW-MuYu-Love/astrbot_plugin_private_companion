@@ -135,21 +135,12 @@ def core_decision_facts(event, prepared, application, *, at):
     has_audio = bool(getattr(native, "audios", ()) or kinds & {"Record", "record", "audio"})
     has_video = bool(getattr(native, "videos", ()) or kinds & {"Video", "video"})
 
-    def quotes_bot(value, depth=0):
-        if depth > 4:
-            return False
-        if account and str(getattr(value, "sender_id", "")) == account:
-            return True
-        return any(quotes_bot(child, depth + 1) for name in ("quotes", "forwards", "nodes")
-                   for child in (getattr(value, name, ()) or ()))
-
     facts = {
         "scope_kind": prepared.get("channel"),
         "message_kind": "text" if text else "image" if has_image else "audio" if has_audio else "video" if has_video else "text",
         "user_text": text[:12000], "speaker_id": sender, "bot_account_id": account,
         "is_bot_message": bool(account and sender == account),
-        "quoted_bot_message": trigger["quoted_bot"] or any(quotes_bot(item) for name in ("quotes", "forwards")
-            for item in (getattr(native, name, ()) or ())),
+        "quoted_bot_message": trigger.get("quoted_bot") is True and not trigger.get("quoted_other"),
         "mentioned": trigger["mentioned"], "native_wakeup": trigger["native_wakeup"],
         "mentions_others": trigger["mentions_others"], "has_image": has_image,
         "has_audio": has_audio, "has_video": has_video,
@@ -723,6 +714,37 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
         if gate_result is not None:
             result = gate_result
     active, instruction = decision_advice(result)
+    admission = prepared.get("group_admission") if isinstance(prepared.get("group_admission"), Mapping) else {}
+    if (prepared.get("channel") == "group" and not reply_to_bot
+            and result.get("status") != "ok"
+            and active.get("action") not in SETTLED_GROUP_REPLY_ACTIONS | {"wait", "silent"}):
+        fail_reason = str(result.get("reason") or "")
+        candidate_reason = str(admission.get("reason") or "")
+        if fail_reason == "laya_circuit_open":
+            # Non-@, non-reply-to-bot group candidates back off safely while the
+            # foreground circuit breaker is open instead of fail-opening into a
+            # long main-LLM turn that blocks subsequent real @bot mentions.
+            active, instruction = {"action": "silent"}, ""
+            result = {**result, "circuit_open_backoff": True}
+        elif fail_reason == "laya_inference_timeout" and candidate_reason in {"reply_follow_up", "active_follow_up"}:
+            native = prepared.get("native_input")
+            current_speaker = str(
+                getattr(getattr(native, "principal", None), "native_account_id", "") or ""
+            ).strip()
+            last_addressed = ""
+            if isinstance(facts, Mapping):
+                returns = facts.get("recent_bot_send_returns")
+                if isinstance(returns, (list, tuple)) and returns and isinstance(returns[-1], Mapping):
+                    last_addressed = str(returns[-1].get("addressed_speaker_id") or "").strip()
+            if not last_addressed and isinstance(admission.get("continuation"), Mapping):
+                last_addressed = str(
+                    admission["continuation"].get("addressed_speaker_id")
+                    or admission["continuation"].get("speaker_id")
+                    or ""
+                ).strip()
+            if not current_speaker or not last_addressed or current_speaker != last_addressed:
+                active, instruction = {"action": "silent"}, ""
+                result = {**result, "timeout_backoff": True}
     if reply_to_bot and active.get("action") in ("wait", "silent"):
         active = {key: value for key, value in active.items() if key != "action"}
     is_group_wait = (

@@ -28,9 +28,13 @@ SOFT_BARGE_IN_EXTRA = "_companion_v2_soft_barge_in_aborted"
 
 
 def is_core_reply_turn_discarded(event: Any) -> bool:
-    """Return True when ``event`` was soft-barge-in aborted, recalled, suppressed, or skipped."""
+    """Check whether any turn-level cancellation has suppressed this reply."""
     if event is None:
         return False
+    from .core_reply_steering import is_steering_aborted
+
+    if is_steering_aborted(event):
+        return True
     getter = getattr(event, "get_extra", None)
     if not callable(getter):
         return False
@@ -1736,6 +1740,18 @@ def prepare_core_reply_event(
             if remaining > 0:
                 await asyncio.sleep(remaining)
 
+        def _observe_outbound_images(*messages: Any) -> None:
+            try:
+                from .core_reply_media import record_outbound_bot_images
+                seen: set[int] = set()
+                for msg in messages:
+                    if msg is None or id(msg) in seen:
+                        continue
+                    seen.add(id(msg))
+                    record_outbound_bot_images(event, msg, state=state)
+            except Exception:
+                pass
+
         def _record_qq_send(*, had_record: bool) -> None:
             if _is_qq_platform():
                 state["_qq_last_send_monotonic"] = time.monotonic()
@@ -1800,6 +1816,7 @@ def prepare_core_reply_event(
                 observe_core_behavior_delivery(event, part, "failed")
                 raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
             _record_qq_send(had_record=attachment_has_record)
+            _observe_outbound_images(wire, part)
             state["send_returns"] += 1
             record_core_reply_delivery(event, part)
             notify_delivery("returned")
@@ -1889,7 +1906,27 @@ def prepare_core_reply_event(
                 notify_delivery("started", part=wire)
                 observe_core_behavior_delivery(event, part, "started")
                 try:
-                    send_result = await state["_original_send"](wire)
+                    if current_has_record:
+                        from .core_reply_voice import send_voice_part_with_highway_retry
+
+                        def _can_retry_deferred_voice() -> bool:
+                            return not (
+                                state.get("silent_suppressed")
+                                or state.get("recall_aborted")
+                                or state.get("send_unknown")
+                                or is_core_reply_turn_discarded(event)
+                                or private_reply_interrupted(state, has_media=True)
+                                or (callable(state.get("invalidated")) and state["invalidated"]())
+                            )
+
+                        send_result = await send_voice_part_with_highway_retry(
+                            lambda: state["_original_send"](wire),
+                            can_retry=_can_retry_deferred_voice,
+                            before_retry=lambda: assert_core_reply_connection(event),
+                            event_ref=str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                        )
+                    else:
+                        send_result = await state["_original_send"](wire)
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
                         if is_voice and not delivered_any:
@@ -1915,6 +1952,8 @@ def prepare_core_reply_event(
                     return delivered_any
                 delivered_any = True
                 _record_qq_send(had_record=current_has_record)
+                if not current_has_record:
+                    _observe_outbound_images(wire, part)
                 state["send_returns"] += 1
                 record_core_reply_delivery(event, part)
                 if current_has_record:
@@ -2564,6 +2603,7 @@ def prepare_core_reply_event(
                     message = gate_outcome.message
                 send_result = await state["_original_send"](message, *args, **kwargs)
                 if send_result is not False:
+                    _observe_outbound_images(message)
                     try:
                         from .core_reply_external_images import observe_external_tool_send_returned
                         observe_external_tool_send_returned(event, message, message_meta=external_meta)
@@ -2693,14 +2733,41 @@ def prepare_core_reply_event(
                 observe_generated_image_send(image_delivery, part, "started")
                 observe_core_behavior_delivery(event, part, "started")
                 try:
-                    send_result, captured_mid = await _send_with_onebot_mid_capture(
-                        event,
-                        wire,
-                        state["_original_send"],
-                        *args,
-                        capture_onebot_mid=not current_has_record,
-                        **kwargs,
-                    )
+                    if current_has_record:
+                        from .core_reply_voice import send_voice_part_with_highway_retry
+
+                        def _can_retry_inline_voice() -> bool:
+                            return not (
+                                state.get("silent_suppressed")
+                                or state.get("recall_aborted")
+                                or state.get("soft_barge_in_aborted")
+                                or state.get("send_unknown")
+                                or is_core_reply_turn_discarded(event)
+                                or private_reply_interrupted(state, has_media=True)
+                            )
+
+                        send_result, captured_mid = await send_voice_part_with_highway_retry(
+                            lambda: _send_with_onebot_mid_capture(
+                                event,
+                                wire,
+                                state["_original_send"],
+                                *args,
+                                capture_onebot_mid=False,
+                                **kwargs,
+                            ),
+                            can_retry=_can_retry_inline_voice,
+                            before_retry=lambda: assert_core_reply_connection(event),
+                            event_ref=str(state.get("prepared", {}).get("event_ref") or "unknown"),
+                        )
+                    else:
+                        send_result, captured_mid = await _send_with_onebot_mid_capture(
+                            event,
+                            wire,
+                            state["_original_send"],
+                            *args,
+                            capture_onebot_mid=True,
+                            **kwargs,
+                        )
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
                         release_pending_voice_claim(event)
@@ -2735,6 +2802,8 @@ def prepare_core_reply_event(
                     if preview_txt:
                         state["_last_sent_text_preview"] = preview_txt[:120]
                 _record_qq_send(had_record=current_has_record)
+                if not current_has_record:
+                    _observe_outbound_images(wire, part)
                 state["send_returns"] += 1
                 record_core_reply_delivery(event, part)
                 if current_has_record:
@@ -2855,6 +2924,7 @@ def prepare_core_reply_event(
                                     if gate_outcome.message is None:
                                         continue
                                     chunk = gate_outcome.message
+                            _observe_outbound_images(chunk)
                             yield chunk
                     if ext_args:
                         ext_args[0] = _gated_external_stream()
@@ -2918,6 +2988,9 @@ def prepare_core_reply_event(
                                and hasattr(stream, "__aiter__") else None)
             if prepared_stream is not None:
                 stream = present_core_reply_stream(event, stream)
+            if stream is not None and hasattr(stream, "__aiter__"):
+                from .core_reply_thinking_recovery import wrap_managed_stream_with_thinking_recovery
+                stream = wrap_managed_stream_with_thinking_recovery(event, state, stream)
             accounted_by_parts = managed_core_stream or native_bubbles
             state["_stream_send_accounted_by_parts"] = accounted_by_parts
 
@@ -2960,6 +3033,7 @@ def prepare_core_reply_event(
                                 return
                             start_stream()
                         chunks.append(_plain_text(chunk))
+                        _observe_outbound_images(chunk)
                         yield chunk
                 if original_args:
                     original_args[0] = observed_stream()
@@ -3060,6 +3134,8 @@ def prepare_core_reply_event(
     state.pop("reply_interrupted", None)
     state.pop("_core_request_seen", None)
     state.pop("_active_provider_request", None)
+    state.pop("_thinking_recovery", None)
+    state.pop("_thinking_recovery_tool_invoked", None)
     old_task, old_callback = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
     if old_task is not None and old_callback is not None:
         old_task.remove_done_callback(old_callback)

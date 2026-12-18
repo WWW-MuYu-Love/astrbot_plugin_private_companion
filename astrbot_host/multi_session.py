@@ -786,6 +786,12 @@ class MultiHostSession:
             else None
         )
         self.application.group_rhythm_runtime = self.group_rhythm
+        from .core_reply_steering import PreFirstTokenSteeringCoordinator
+        self.reply_steering = PreFirstTokenSteeringCoordinator(
+            runtime=self.runtime,
+            enabled_resolver=self._resolve_pre_first_token_steering_enabled,
+        )
+        self.application.reply_steering = self.reply_steering
         from .external_memory import (
             background_external_memory_reader,
             resolve_default_persona_id,
@@ -1015,7 +1021,9 @@ class MultiHostSession:
         self.application.link_extension_proactive_contact = _link_extension_proactive_contact
         self.runtime.link_extension_proactive_contact = _link_extension_proactive_contact
         self._extension_bus_tokens = []
+        self._bg_research_wakeup_token = None
         self._bind_extension_media_moment_subscriber(native_context)
+        self._bind_background_research_wakeup_subscriber(native_context)
         self.application.image_fallback.attach_port(ReviewFallbackRoutes(self))
         # 私聊权限的**默认值**要在签发那一刻就读到：新用户一开始有没有对话/主动权限，
         # 由 `private_access` 那一组决定（见 companion_v2/relationships/private_access.py）。
@@ -1816,6 +1824,8 @@ class MultiHostSession:
                         already_observed=callable(observe_early),
                     )
                 speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
+                steering_runtime = getattr(self, "reply_steering", None)
+                steering_session_key = getattr(getattr(context, "scope", None), "key", None) or context.key
                 def record_group_observation():
                     self._record_platform_names(event, context)
                     self._record_group_standing(event, context)
@@ -1900,7 +1910,7 @@ class MultiHostSession:
                     question = None
                     if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
                             and reason in ("", "question") and not continuation["limit_reached"]
-                            and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "has_image"))):
+                            and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "reply_ids", "has_image"))):
                         threshold = wakeup["group_wakeup_question_threshold"]
                         if wakeup["group_wakeup_question_enabled"]:
                             question = participation.admission.question_reference(
@@ -1908,7 +1918,8 @@ class MultiHostSession:
                                 settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids,
                                 **group_bundle_kw)
                         score = question["score"] if question else 0
-                        near_threshold = max(1, threshold - 20) <= score <= threshold
+                        near_threshold = (max(1, threshold - 20) <= score
+                                          and (score <= threshold or (question or {}).get("source") == "structure"))
                         interest = not reason and any(word.casefold() in captured.text.casefold()
                                                        for word in wakeup["group_wakeup_interest_keywords"])
                         if near_threshold or interest:
@@ -1934,11 +1945,14 @@ class MultiHostSession:
                                 reason = ""
                             elif active.get("action") in ("reply", "clarify", "interject"):
                                 reason = candidate_reason
+                    courtesy_turn.unsolicited = reason in {"question", "interest", "natural_view", "interjection"}
+                    if reason and hold_reason(event):
+                        return Outcome.success({"admitted": False, "reason": hold_reason(event)})
                     closeout = participation.high_intensity_state(
                         context, captured.instruction, at=captured.at, settings=settings)
                     # Issue #836: mention/wakeup candidates are direct addresses;
                     # the high-intensity closeout cooldown must not swallow them.
-                    addressed = facts["mentioned"] or facts["native_wakeup"] or reason == "direct_word"
+                    addressed = facts["mentioned"] or facts["native_wakeup"] or reason in group_high_intensity.BYPASS_REASONS
                     if reason and not addressed:
                         air_decision = participation.evaluate_air_guard(
                             context,
@@ -1965,11 +1979,15 @@ class MultiHostSession:
                         # its window cap or budget silently drop these.
                         if gate_air["group_high_intensity_enabled"] and not addressed:
                             from companion_v2.conversation import group_topic_gate
+                            reply_ids = facts.get("reply_ids") or ()
+                            reply_to_id = str(reply_ids[0]) if reply_ids else ""
                             allowed, gate = group_topic_gate.decide(
                                 self.runtime, context, event_id=captured.event_id, reason=reason,
                                 text=captured.text, at=captured.at, enabled=True,
                                 window_seconds=gate_air["group_air_guard_window_seconds"],
-                                max_replies=max(2, gate_air["group_air_guard_max_bot_replies"]))
+                                max_replies=max(2, gate_air["group_air_guard_max_bot_replies"]),
+                                reply_to_id=reply_to_id,
+                                commit=False)
                             if not allowed:
                                 logger.info(
                                     "[CompanionV2] 群聊高压话题排队：本轮跳过 reason=%s decision=%s "
@@ -1996,7 +2014,32 @@ class MultiHostSession:
                         except Exception as error:
                             logger.warning("[CompanionV2] 群表情后台收录调度降级 error_type=%s",
                                            type(error).__name__)
+                    steering_decision = None
+                    if (
+                        bool(reason)
+                        and reason != "repeat"
+                        and steering_runtime is not None
+                        and steering_runtime.has_active_turn(steering_session_key)
+                    ):
+                        decision = self.try_steer_inflight_turn(
+                            event,
+                            context=context,
+                            session_key=steering_session_key,
+                            speaker_id=captured.principal.native_account_id,
+                            text=speaker_text,
+                            event_id=captured.event_id,
+                            explicit_mention_bot=bool(facts.get("mentioned")),
+                            channel="group",
+                        )
+                        if decision.interrupted:
+                            steering_decision = {
+                                "interrupted": True,
+                                "turn_id": decision.turn_id,
+                                "interrupt_count": decision.interrupt_count,
+                                "merged_text": decision.merged_text,
+                            }
                     return Outcome.success({"admitted": bool(reason), "reason": reason,
+                        **({"steering_decision": steering_decision} if steering_decision is not None else {}),
                         **({"semantic_review": semantic_review} if semantic_review is not None else {}),
                         "continuation": continuation,
                         "trigger_facts": facts,
@@ -2269,6 +2312,7 @@ class MultiHostSession:
         async with self._intake[target.target_id]:
             presence, typing_context, typing_turn, prepared_ok = None, None, None, False
             inflight_context_key, inflight_turn_id = None, None
+            steering_handle = None
             try:
                 await asyncio.to_thread(self.application.require_running)
                 connection_lease = (plan.connection_lease if plan is not None and plan.connection_lease is not None
@@ -2359,6 +2403,63 @@ class MultiHostSession:
                 from companion_v2.conversation.native_turns import begin_inflight_turn
                 begin_inflight_turn(self.runtime, context.key, turn_id, role_owner=context)
                 inflight_context_key, inflight_turn_id = context.key, turn_id
+                steering_enabled = self._resolve_pre_first_token_steering_enabled()
+                steering_session_key = getattr(getattr(context, "scope", None), "key", None) or context.key
+                steering_runtime = getattr(self, "reply_steering", None)
+                steering_rerun = False
+                steering_merged_text = ""
+                pre_steering_text = captured.text
+                pre_steering_group_text = None
+                if steering_runtime is not None:
+                    tool_executor = getattr(self.application, "_core_reply_tool_executor", None)
+                    pending_rerun = steering_runtime.consume_pending_rerun(
+                        steering_session_key,
+                        event_id=captured.event_id,
+                        event=event,
+                    )
+                    if pending_rerun is None and steering_runtime.has_active_turn(steering_session_key):
+                        steer_decision = self.try_steer_inflight_turn(
+                            event,
+                            context=context,
+                            session_key=steering_session_key,
+                            speaker_id=captured.principal.native_account_id,
+                            text=captured.text,
+                            event_id=captured.event_id,
+                            explicit_mention_bot=bool((group_admission or {}).get("mentioned")),
+                            channel="group" if context.scope.kind is ScopeKind.GROUP else "private",
+                        )
+                        if steer_decision.interrupted:
+                            pending_rerun = steering_runtime.consume_pending_rerun(
+                                steering_session_key,
+                                event_id=captured.event_id,
+                                event=event,
+                            ) or steer_decision.previous_handle
+                    if pending_rerun is not None:
+                        steering_handle = steering_runtime.begin_rerun(
+                            pending_rerun,
+                            event=event,
+                            event_id=captured.event_id,
+                            tool_executor=tool_executor,
+                        )
+                        steering_rerun = True
+                        steering_merged_text = steering_handle.merged_text
+                        if steering_merged_text:
+                            captured = replace(captured, text=steering_merged_text)
+                            from .core_reply_steering import apply_steered_merged_text_to_event
+                            apply_steered_merged_text_to_event(event, steering_merged_text)
+                    else:
+                        steering_handle = steering_runtime.begin_turn(
+                            steering_session_key,
+                            turn_id=turn_id,
+                            channel="group" if context.scope.kind is ScopeKind.GROUP else "private",
+                            speaker_id=captured.principal.native_account_id,
+                            initial_text=captured.text,
+                            origin_key=context.key,
+                            event=event,
+                            event_id=captured.event_id,
+                            enabled=steering_enabled,
+                            tool_executor=tool_executor,
+                        )
                 presence = self.application.presence
                 if presence is not None:
                     typing_context, typing_turn = context, turn_id
@@ -2378,7 +2479,9 @@ class MultiHostSession:
                     raw_text = "".join(part.text for part in getattr(event.message_obj, "message", ())
                         if getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) == "Plain"
                         and isinstance(getattr(part, "text", None), str))
-                    captured = replace(captured, text=raw_text,
+                    pre_steering_group_text = raw_text if not steering_rerun else pre_steering_text
+                    effective_group_text = steering_merged_text or raw_text
+                    captured = replace(captured, text=effective_group_text,
                         merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())))
                 prewarm = getattr(plan, "prewarm", None) if plan is not None else None
                 if not (
@@ -2485,6 +2588,7 @@ class MultiHostSession:
                             snapshot,
                         )
                         voice_settings_available = True
+                        steering_enabled = self._resolve_pre_first_token_steering_enabled(snapshot)
                     except Exception as error:
                         logger.warning("[CompanionV2] 核心回复文字设置暂不可读，保留宿主发送 error_type=%s", type(error).__name__)
                 from .core_reply_forwards import (
@@ -2509,6 +2613,9 @@ class MultiHostSession:
                                 base_text, parsed_forwards, adaptation_enabled=False,
                             ),
                         )
+                if steering_handle is not None:
+                    steering_handle.enabled = steering_enabled
+                    steering_handle.initial_text = captured.text
                 channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
                 laya_turn_bundle = None
                 laya_bundle_decision = None
@@ -2853,7 +2960,13 @@ class MultiHostSession:
                     self.bridge.context, voice_policy, event.unified_msg_origin, channel)
                 if configured_voice_policy is None:
                     configured_voice_direction = ""
-                elif voice_policy == configured_voice_policy:
+                elif (
+                    voice_policy == configured_voice_policy
+                    and not any(
+                        getattr(voice_policy, attr, "")
+                        for attr in ("_provider_override", "_model_override", "_voice_override")
+                    )
+                ):
                     configured_voice_direction = voice_direction
                 else:
                     configured_voice_direction = await provider_direction(
@@ -2877,9 +2990,21 @@ class MultiHostSession:
                 from .dsh.provenance import is_internal
                 from .dsh.commands import is_direct_command
                 internal_report = is_internal(event) or is_direct_command(event)
+                ledger_captured = (
+                    replace(
+                        captured,
+                        text=(
+                            pre_steering_group_text
+                            if context.scope.kind is ScopeKind.GROUP and pre_steering_group_text is not None
+                            else pre_steering_text
+                        ),
+                    )
+                    if steering_rerun and steering_merged_text and parsed_forwards is None
+                    else captured
+                )
                 if self.core_reply_observations is not None and not internal_report:
                     try:
-                        source_future = self.core_reply_observations.input(context, captured, turn_id=turn_id,
+                        source_future = self.core_reply_observations.input(context, ledger_captured, turn_id=turn_id,
                             expression_signal_ids=stage_expression_signal_ids)
                     except Exception as error:
                         logger.warning("[CompanionV2] 入站后台观察调度降级 error_type=%s", type(error).__name__)
@@ -2920,13 +3045,18 @@ class MultiHostSession:
                     **({"message_alias_meta": dict(message_alias_meta)} if isinstance(message_alias_meta, Mapping) and message_alias_meta else {}),
                     **({"group_talk_value": captured_group_talk_value} if channel == "group" else {}),
                     **({"group_rhythm_runtime": self.group_rhythm} if channel == "group" and getattr(self, "group_rhythm", None) is not None else {}),
+                    "pre_first_token_steering_enabled": steering_enabled,
+                    **({"steering_handle": steering_handle} if steering_handle is not None else {}),
+                    **({"steering_rerun": True, "steering_merged_text": steering_merged_text,
+                        "steering_interrupt_count": steering_handle.interrupt_count}
+                       if steering_rerun and steering_handle is not None else {}),
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
                     **({"_presealed_laya": presealed_laya_cache} if presealed_laya_cache is not None else {}),
                     **({"laya_style_decision": presealed_style_decision} if presealed_style_decision is not None else {}),
                     "turn_id": turn_id,
-                    "native_input": captured,
+                    "native_input": ledger_captured,
                     "group_trigger": group_trigger,
                     "native_source_future": source_future,
                     "native_maintenance_future": maintenance_future,
@@ -2980,6 +3110,8 @@ class MultiHostSession:
                 return CoreReplyOutcome.failed("host_core_reply_prepare_failed", "core reply admission could not be prepared")
             finally:
                 if not prepared_ok:
+                    if steering_handle is not None and getattr(self, "reply_steering", None) is not None:
+                        self.reply_steering.finish_turn(steering_handle.session_key, handle=steering_handle)
                     if inflight_context_key and inflight_turn_id:
                         from companion_v2.conversation.native_turns import end_inflight_turn
                         end_inflight_turn(self.runtime, inflight_context_key, inflight_turn_id)
@@ -3039,27 +3171,66 @@ class MultiHostSession:
 
     async def _on_group_rhythm_wake(self, context, decision, *, reason="silent_view", event=None,
                                     prepared=None, watch=None):
-        """Record/review a matured wait-watch or silent-view wake without colliding with live turns."""
-        participation = getattr(getattr(self.application, "tools", None), "group_participation", None)
-        admission = getattr(participation, "admission", None)
-        if admission is not None:
-            has_live = getattr(admission, "has_concurrent_or_newer_core_turn", None)
-            if callable(has_live) and has_live(context, "__rhythm_wake__"):
-                return None
-        logger.info(
-            "[CompanionV2] 群聊节律定时器唤醒 reason=%s decision=%s prob=%.4f scope=%s",
-            reason,
-            getattr(decision, "reason", reason),
-            float(getattr(decision, "probability", 0.0) or 0.0),
-            getattr(getattr(context, "scope", None), "native_scope_id", ""),
+        """A quiet timer may end a wait, never originate or replay a user request."""
+        if reason != "wait_recheck" or watch is None:
+            return False
+        admission = self.application.tools.group_participation.admission
+        if admission.has_concurrent_or_newer_core_turn(context, "__rhythm_wake__"):
+            return False
+
+        def close_original():
+            self.application.require_running()
+            at = self.now()
+            require(self.application.tasks.check_context_access(context, action="conversation.reply", observed_at=at))
+            return admission.close_wait(context, (prepared or {}).get("event_id"), wake_at=watch.wake_at, at=at)
+
+        return await asyncio.to_thread(close_original)
+
+    def _resolve_pre_first_token_steering_enabled(self, snapshot=None) -> bool:
+        from .core_reply_steering import resolve_pre_first_token_steering_enabled
+        return resolve_pre_first_token_steering_enabled(
+            {"runtime": self._raw_runtime_config()},
+            snapshot=snapshot,
         )
-        handler = getattr(self, "on_group_rhythm_wake_callback", None)
-        if callable(handler):
-            res = handler(context, decision, reason=reason, event=event, prepared=prepared, watch=watch)
-            if asyncio.iscoroutine(res):
-                return await res
-            return res
-        return decision
+
+    def try_steer_inflight_turn(
+        self,
+        event,
+        *,
+        context=None,
+        session_key: str = "",
+        speaker_id: str = "",
+        text: str = "",
+        event_id: str = "",
+        explicit_mention_bot: bool = False,
+        channel: str = "",
+    ):
+        """Attempt pre-first-token steering against an active turn in this session."""
+        from .core_reply_steering import SteeringBlockReason, SteeringDecision
+        coordinator = getattr(self, "reply_steering", None)
+        if coordinator is None:
+            return SteeringDecision(
+                interrupted=False,
+                block_reason=SteeringBlockReason.NO_ACTIVE_TURN,
+                defer_to_next_turn=False,
+            )
+        key = str(session_key or getattr(getattr(context, "scope", None), "key", "") or getattr(context, "key", "") or "").strip()
+        if not key:
+            return SteeringDecision(
+                interrupted=False,
+                block_reason=SteeringBlockReason.NO_ACTIVE_TURN,
+                defer_to_next_turn=False,
+            )
+        _ = channel
+        return coordinator.try_interrupt(
+            key,
+            sender_id=speaker_id,
+            text=text,
+            event_id=event_id,
+            explicit_mention_bot=explicit_mention_bot,
+            event=event,
+            tool_executor=getattr(self.application, "_core_reply_tool_executor", None),
+        )
 
     def _resolve_group_talk_value(self, settings, snapshot=None):
         from companion_v2.conversation.group_view_rhythm import resolve_talk_value
@@ -3255,14 +3426,59 @@ class MultiHostSession:
         )
         emitter("role.state_changed", payload)
 
+    def notify_active_reply_wakeup(self, context, *, now=None, explicit_awake: bool = False):
+        """Notify the canonical physiological state coordinator when an active reply is delivered."""
+        if context is None:
+            return None
+        life_runtime = getattr(self, "life_runtime", None)
+        if life_runtime is None:
+            life_runtime = getattr(getattr(self, "application", None), "life_runtime", None)
+        notifier = getattr(life_runtime, "notify_active_reply_wakeup", None)
+        if not callable(notifier):
+            return None
+        at = now if now is not None else self.now()
+        try:
+            result = notifier(context, at, explicit_awake=explicit_awake)
+            if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(result, name="companion-v2:active-reply-wakeup")
+                except RuntimeError:
+                    if hasattr(result, "close"):
+                        result.close()
+                return None
+            return result
+        except TypeError:
+            try:
+                return notifier(context, at)
+            except Exception as error:
+                logger.debug("[CompanionV2] 生理状态唤醒回调跳过 error_type=%s", type(error).__name__)
+                return None
+        except Exception as error:
+            logger.debug("[CompanionV2] 生理状态唤醒回调跳过 error_type=%s", type(error).__name__)
+            return None
+
     async def plan_calendar(self, event, target, *, mode, refresh=False):
         async with self._intake[target.target_id]:
             captured, context = await self._calendar_context(event, target)
             binding = self.application.state_maintenance.bindings.get(context.key)
-            if binding is None:
-                raise TaskError("planning_role_changed", "original role binding is unavailable")
-            result = await self.application.calendar_planning.run(context, binding[1], mode=mode,
-                slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+            needs_bind = (
+                binding is None
+                or not binding[0].same_window(context)
+                or binding[0].actor.policy_revision != context.actor.policy_revision
+                or binding[1] != captured.instruction
+            )
+            if needs_bind:
+                self.application.life_runtime.bind(context, captured.instruction, guard=self.bridge.verify_role)
+                self.application.state_maintenance.bind(context, captured.instruction, guard=self.bridge.verify_role)
+                self.application.contact_schedule.bind_context(context)
+                if self.application.presence is not None:
+                    self.application.presence.bind(context)
+            instruction = captured.instruction
+            result = await self.application.calendar_planning.run(
+                context, instruction, mode=mode,
+                slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh,
+            )
             await self._emit_schedule_state_changed(context, action="calendar.plan")
             return result
 
@@ -3673,7 +3889,176 @@ class MultiHostSession:
         except Exception:
             pass
 
+    def _bind_background_research_wakeup_subscriber(self, native_context) -> None:
+        from .core_reply_background_research import (
+            BACKGROUND_RESEARCH_EVENT_TOPIC,
+            register_background_research_wakeup_handler,
+        )
+        from .extension_bus import extension_bus_for
+
+        try:
+            self._bg_research_wakeup_token = register_background_research_wakeup_handler(
+                self.application,
+                self._handle_background_research_wakeup,
+                subscriber_id="multi_session.background_research_wakeup",
+            )
+        except Exception as error:
+            logger.debug(
+                "[CompanionV2] 注册后台协查唤醒订阅跳过 error_type=%s",
+                type(error).__name__,
+            )
+        bus = extension_bus_for(native_context)
+        if bus is not None:
+            async def _on_cep_research_completed(payload):
+                if isinstance(payload, Mapping):
+                    logger.debug(
+                        "[CompanionV2] 收到后台协查 CEP 完成通知 task_id=%s status=%s",
+                        str(payload.get("task_id") or ""),
+                        str(payload.get("status") or ""),
+                    )
+                if not getattr(self.application, "closed", False):
+                    self.application.notify()
+                return {"acknowledged": True}
+
+            try:
+                token = bus.subscribe_event(
+                    BACKGROUND_RESEARCH_EVENT_TOPIC,
+                    _on_cep_research_completed,
+                    subscriber_id="companion_host.background_research_completed",
+                    is_active=lambda: not getattr(self.application, "closed", False),
+                )
+                self._extension_bus_tokens.append((bus, token))
+            except Exception:
+                pass
+
+    async def _handle_background_research_wakeup(self, completion) -> dict:
+        """Production wakeup handler for completed read-only background research tasks.
+
+        Preserves the sole voice outlet invariant: the subagent never messages the
+        user directly. When the session is busy, completions stay queued in the
+        wakeup bus for Zone C injection; when idle, a custom host dispatcher or
+        persona-voiced follow-up can deliver cleanly and drain the bus on success.
+        """
+        if completion is None or getattr(completion, "cancelled", False):
+            return {"handled": False, "reason": "cancelled"}
+        if getattr(self.application, "closed", False):
+            return {"handled": False, "reason": "closed"}
+        envelope = str(getattr(completion, "wakeup_envelope", "") or "").strip()
+        if not envelope:
+            return {"handled": False, "reason": "empty_envelope"}
+        scope = getattr(completion, "scope", None)
+        if scope is None:
+            return {"handled": False, "reason": "missing_scope"}
+
+        self.application.notify()
+
+        # If a foreground turn is currently running in this scope, keep the
+        # completion in the wakeup bus so Zone C drains it cleanly without colliding.
+        steering = getattr(self, "reply_steering", None)
+        if steering is not None and (
+            steering.has_active_turn(scope.window_key)
+            or (scope.unified_msg_origin and steering.has_active_turn(scope.unified_msg_origin))
+        ):
+            return {"handled": True, "mode": "deferred_to_active_turn", "task_id": completion.task_id}
+
+        # Allow explicit host/application callback injection first.
+        dispatcher = (
+            getattr(self, "_background_research_wakeup_dispatcher", None)
+            or getattr(self.application, "on_background_research_wakeup", None)
+        )
+        if callable(dispatcher):
+            res = dispatcher(completion)
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                res = await res
+            if res is True or (isinstance(res, Mapping) and res.get("delivered") is True):
+                from .core_reply_background_research import background_research_manager_for
+                manager = background_research_manager_for(self.application, create=False)
+                if manager is not None:
+                    manager.drain_wakeups(scope)
+                return {"handled": True, "mode": "dispatched", "task_id": completion.task_id}
+            return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+
+        # Live AstrBot callback when idle: compose a persona-voiced follow-up via
+        # the host model and send through native_context.send_message, then drain.
+        host_ctx = getattr(getattr(self, "bridge", None), "context", None) or getattr(
+            self.application, "host_context", None
+        )
+        origin = str(getattr(scope, "unified_msg_origin", "") or "").strip()
+        llm_generate = getattr(host_ctx, "llm_generate", None) if host_ctx is not None else None
+        send_message = getattr(host_ctx, "send_message", None) if host_ctx is not None else None
+        if not (origin and callable(llm_generate) and callable(send_message)):
+            return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+
+        # Re-verify current binding and avoid disturbing an actively sleeping role.
+        binding = getattr(getattr(self.application, "state_maintenance", None), "bindings", {}).get(scope.window_key)
+        instruction = ""
+        bound_ctx = None
+        if isinstance(binding, tuple) and len(binding) >= 2:
+            bound_ctx, instruction = binding[0], str(binding[1] or "")
+        if bound_ctx is not None and getattr(getattr(bound_ctx, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+            try:
+                from companion_v2.role_work.life import rest_gate
+                settings = rest_gate.read_settings(self.runtime, bound_ctx)
+                if rest_gate.sleep_context(self.runtime, bound_ctx, now=self.now(), settings=settings).get("resting"):
+                    return {"handled": True, "mode": "deferred_while_sleeping", "task_id": completion.task_id}
+            except Exception:
+                pass
+
+        try:
+            provider_getter = getattr(host_ctx, "get_using_provider", None)
+            provider = provider_getter(origin) if callable(provider_getter) else None
+            provider_id = ""
+            if provider is not None:
+                meta = provider.meta() if callable(getattr(provider, "meta", None)) else None
+                provider_id = str(getattr(meta, "id", "") or getattr(provider, "id", "") or "").strip()
+            if not provider_id:
+                return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+            system_prompt = (
+                f"{instruction}\n\n"
+                "你刚刚交给后台查证的事情已经有了结果。请完全用你平时和对方说话的口吻，自然简短地把查到的重点告诉对方，"
+                "不要暴露系统标签、JSON 或任务编号。"
+            ).strip()
+            llm_resp = await llm_generate(
+                chat_provider_id=provider_id,
+                prompt=envelope,
+                system_prompt=system_prompt,
+            )
+            reply_text = str(getattr(llm_resp, "completion_text", "") or "").strip()
+            if not reply_text:
+                return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+            from astrbot.api.message_components import Plain
+            from astrbot.core.message.message_event_result import MessageChain
+            sent = send_message(origin, MessageChain(chain=[Plain(reply_text)]))
+            if asyncio.iscoroutine(sent) or hasattr(sent, "__await__"):
+                sent = await sent
+            if sent is False:
+                return {"handled": False, "mode": "send_rejected", "task_id": completion.task_id}
+            from .core_reply_background_research import background_research_manager_for
+            manager = background_research_manager_for(self.application, create=False)
+            if manager is not None:
+                manager.drain_wakeups(scope)
+            return {"handled": True, "mode": "delivered", "task_id": completion.task_id}
+        except Exception as error:
+            logger.debug(
+                "[CompanionV2] 后台协查主动回呼降级为下轮注入 task_id=%s error_type=%s",
+                completion.task_id,
+                type(error).__name__,
+            )
+            return {"handled": True, "mode": "queued_for_zone_c", "task_id": completion.task_id}
+
     async def close(self, *, grace_seconds=0.5):
+        if getattr(self, "_bg_research_wakeup_token", None):
+            try:
+                from .core_reply_background_research import unregister_background_research_wakeup_handler
+                unregister_background_research_wakeup_handler(self.application, self._bg_research_wakeup_token)
+            except Exception:
+                pass
+            self._bg_research_wakeup_token = None
+        try:
+            from .core_reply_background_research import close_core_background_research
+            await close_core_background_research(self.application)
+        except Exception:
+            pass
         for bus, token in tuple(getattr(self, "_extension_bus_tokens", ()) or ()):
             try:
                 bus.unsubscribe_event(token)
@@ -3685,6 +4070,9 @@ class MultiHostSession:
         rhythm_runtime = getattr(self, "group_rhythm", None)
         if rhythm_runtime is not None:
             await rhythm_runtime.close()
+        steering_runtime = getattr(self, "reply_steering", None)
+        if steering_runtime is not None:
+            steering_runtime.close()
         await self.core_reply_maintenance.close()
         from .core_reply_tools import close_core_reply_tools
         await close_core_reply_tools(self.application)

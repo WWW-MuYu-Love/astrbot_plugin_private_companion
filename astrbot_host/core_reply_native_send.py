@@ -20,12 +20,16 @@ except ModuleNotFoundError as error:
         raise
     from astrbot.core.tools.message_tools import SendMessageToUserTool
 
-from companion_v2.execution.models import TaskError, digest
+from companion_v2.execution.models import SideEffect, TaskError, digest
 from .core_reply import (
     CORE_REPLY_CONTEXT_EXTRA,
     assert_core_reply_connection,
     is_definite_platform_rejection,
     sent_core_text,
+)
+from .core_reply_steering import (
+    claim_steering_first_bubble,
+    mark_steering_side_effect_executed,
 )
 
 _is_definite_platform_rejection = is_definite_platform_rejection
@@ -138,6 +142,15 @@ class _CurrentReplyContext:
             except BaseException:
                 release_pending_voice_claim(tool._event)
                 raise
+            if not claim_steering_first_bubble(tool._event):
+                release_pending_voice_claim(tool._event)
+                raise TaskError("steering_aborted", "turn was interrupted before first bubble")
+            mark_steering_side_effect_executed(
+                tool._event,
+                "send_message_to_user",
+                side_effect=SideEffect.MESSAGE_DELIVERY,
+                effect="unknown",
+            )
             attempts[key] = "started"
             state["send_attempts"] += 1
             tool.observe("started")
@@ -415,8 +428,8 @@ class CurrentReplySendTool(SendMessageToUserTool):
                     if isinstance(texts, list) and deferred in texts:
                         self._event.set_extra(key, [item for item in texts if item != deferred])
                 return (
-                    f"{result}\n[已送达当前会话 · 仅图片] 图片已发送，文案留待最终回复统一输出；"
-                    "请直接用自然语言输出配文，勿重复调用 send_message_to_user。"
+                    f"{result}\n[已送达当前会话 · 仅图片] 图片已发出（仍处同一轮回复，对方未发新消息），"
+                    "顺着对方刚才的话头自然补一句配文收尾即可，无需再调 send_message_to_user。"
                 )
             if summary.get("effective_finish_turn"):
                 parts = []
@@ -436,8 +449,8 @@ class CurrentReplySendTool(SendMessageToUserTool):
                 )
             if summary.get("has_media") and not summary.get("has_text") and not summary.get("has_mention"):
                 return (
-                    f"{result}\n[已送达当前会话 · 仅媒体] 媒体已发送，可直接用自然语言配文回复，"
-                    "请勿重复调用 send_message_to_user。"
+                    f"{result}\n[已送达当前会话 · 仅媒体] 媒体已发出（仍处同一轮回复，对方未发新消息），"
+                    "顺着对方刚才的话头自然补一句配文收尾即可，无需再调 send_message_to_user。"
                 )
             return (
                 f"{result}\n[已送达当前会话] 正文已送达；若本轮已答完整请仅输出 <pc_turn_done/> 静默结束，"
