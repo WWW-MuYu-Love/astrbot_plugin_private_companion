@@ -81,7 +81,7 @@ CONFIG_DEFAULTS = {
     "enable_group_behavior_imitation": True,
     "enable_group_behavior_feedback": True,
     "group_behavior_guidance": "",
-    "sleep_mute_group_enabled": False,
+    "sleep_mute_group_enabled": True,
     "sleep_mute_group_allow_wake": "none",
 }
 CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
@@ -337,6 +337,8 @@ class GroupParticipation:
         """Evaluate ``group_air_guard_mode`` via ``group_high_intensity`` reusing ``GroupSpeechLedger``."""
         air = group_air_settings(settings)
         mode = air.get("group_air_guard_mode", group_high_intensity.DEFAULT_GROUP_AIR_GUARD_MODE)
+        if not air["group_air_guard_enabled"]:
+            mode = "prompt_hint"
         active_closeout = (
             closeout
             if closeout is not None

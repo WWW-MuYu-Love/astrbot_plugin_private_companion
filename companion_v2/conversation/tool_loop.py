@@ -129,27 +129,6 @@ class ToolSource:
             raise ValueError("source offer requires an exact original reference")
 
 
-def _schedule_schema():
-    return {
-        "type": "object",
-        "description": "Absolute local schedule: anchor must include a UTC offset, timezone_name is IANA.",
-        "properties": {
-            "anchor": {"type": "string", "format": "date-time",
-                       "description": "ISO-8601 timestamp with offset, e.g. 2026-11-03T07:55:00+08:00."},
-            "timezone_name": {"type": "string",
-                              "description": "IANA timezone such as Asia/Shanghai."},
-            "frequency": {"type": "string",
-                          "enum": ["once", "daily", "weekly", "monthly", "yearly"]},
-            "interval": {"type": "integer", "minimum": 1},
-            "count": {"type": "integer", "minimum": 1},
-            "fold": {"type": "integer", "enum": [0, 1]},
-            "gap_policy": {"type": "string", "enum": ["reject", "shift_forward"]},
-        },
-        "required": ["anchor", "timezone_name"],
-        "additionalProperties": False,
-    }
-
-
 def specification(action, required, optional=(), description="Use the original role's authorized local agenda."):
     properties = {key: dict(_FIELD_SCHEMAS.get(key, {})) for key in sorted(set(required) | set(optional))}
     if action in ("memo.create", "memo.list"):
@@ -296,7 +275,7 @@ class LocalRoleTools:
         from companion_v2.agenda.calendar_tools import CalendarTools
         self.calendar = CalendarTools(calendar, messages) if calendar is not None else None
         self.weather = WeatherTools(weather_port, role_state)
-        self.web = WebSearchTools(web_search_factory)
+        self.web = WebSearchTools(web_search_factory, max_searches_resolver=self._web_search_turn_limit)
         if external is not None and external.messages is not messages:
             raise ValueError("external tools must attach to the original message owner")
         self.external = external
@@ -1209,6 +1188,24 @@ class LocalRoleTools:
         except BaseException:
             await asyncio.to_thread(self._mark_tool_call_unknown_sync, run, call)
             raise
+
+    def _web_search_turn_limit(self, context):
+        """Read configured per-turn web search ceiling for this context (defaults to 2)."""
+        try:
+            from .reply_settings import GROUP as REPLY_GROUP, PRIVATE_TOOL_DEFAULTS, ReplyConfigurationOwner, target_for
+            cfg = self.configuration
+            if cfg is not None and getattr(cfg, "registry", None) is not None and REPLY_GROUP in cfg.registry.groups:
+                field_id = REPLY_GROUP + ".web_search_max_per_turn"
+                field = cfg.registry.fields.get(field_id)
+                if field is not None:
+                    owner = cfg._owners.get(field.owner_id) or ReplyConfigurationOwner(cfg.store)
+                    snap = owner.read(target_for(context), (field,))
+                    entry = snap.fields.get(field_id)
+                    if entry is not None and type(entry.value) is int:
+                        return entry.value
+            return PRIVATE_TOOL_DEFAULTS["web_search_max_per_turn"]
+        except Exception:
+            return None
 
     async def _execute_web_search(self, run, model_call_id, call):
         _, replay, rows = await asyncio.to_thread(self._prepare_or_replay_sync, run, model_call_id, call)
