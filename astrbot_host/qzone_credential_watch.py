@@ -22,6 +22,7 @@ import logging
 import time
 
 from companion_v2.capabilities.privacy import is_core
+from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.qzone.credential import CredentialWatch, disconnect_message, recovered_message
 
@@ -249,14 +250,59 @@ class QzoneCredentialWatch:
         if synced_delay is not None:
             return synced_delay
         try:
-            await self._probe_credential(transport, self_id=account_id)
+            credential = await self._probe_credential(transport, self_id=account_id)
+            verdict = await self._validate(transport, credential)
+            if verdict == "auth":
+                # Stale manual cookie: it is now marked rejected, so re-acquire
+                # falls through to the live OneBot session. Validate that too
+                # before claiming recovery or clearing any 12h pause.
+                note = getattr(transport, "note_auth_failure", None)
+                if callable(note):
+                    note("auth_rejected")
+                credential = await self._probe_credential(transport, self_id=account_id)
+                verdict = await self._validate(transport, credential)
+            if verdict == "auth":
+                raise TaskError("qzone_auth_blocked", "QQ 空间登录凭据已失效")
+            if verdict != "ok":
+                # Network hiccup: neither condemn nor claim ready; retry soon.
+                logger.info("V2 qzone credential.watch: status=validate_unknown")
+                return FIRST_RETRY_SECONDS
         except Exception as error:
             if self.controller.session is session:
                 return await self._failed(transport, error)
             return IDLE_SECONDS
         if self.controller.session is not session:
             return IDLE_SECONDS
+        self._clear_pause(session, service, at)
         return await self._recovered(transport)
+
+    @staticmethod
+    async def _validate(transport, credential) -> str:
+        validate = getattr(transport, "validate_credential", None)
+        if not callable(validate):
+            return "ok"
+        try:
+            return str(await validate(credential) or "unknown")
+        except Exception:
+            return "unknown"
+
+    def _clear_pause(self, session, service, at) -> None:
+        """A validated session ends any earlier 12h auth pause immediately."""
+        clear = getattr(service, "_success", None)
+        if not callable(clear):
+            return
+        try:
+            contexts = QzoneLifePublisher._target_contexts(session, at)
+        except Exception:
+            return
+        for context in contexts:
+            try:
+                state = service.state(context)
+                if getattr(state, "auth_block_until", "") or getattr(state, "auth_failure_count", 0):
+                    clear(context, at)
+                    logger.info("V2 qzone credential.watch: status=pause_cleared")
+            except Exception:
+                continue
 
     async def _failed(self, transport, error) -> float:
         if self._in_startup_grace():

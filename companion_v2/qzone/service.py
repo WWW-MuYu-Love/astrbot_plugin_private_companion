@@ -507,6 +507,10 @@ class QzoneService:
 
     async def _try_silent_refresh(self, context, at, current_credential):
         """Request one fresh session snapshot after an explicit auth rejection (401/403/-3000)."""
+        # Tell the transport first: a rejected manual cookie must be marked so
+        # the refresh falls through to the live OneBot session instead of
+        # handing back the same stale manual text and pausing for 12h.
+        self._note_transport_auth_failure(context, "auth_rejected")
         credential_fn = getattr(self.transport, "credential", None)
         if not callable(credential_fn):
             return None

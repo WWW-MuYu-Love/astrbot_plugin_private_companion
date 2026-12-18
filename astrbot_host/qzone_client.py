@@ -24,6 +24,8 @@ state masks the account id.
 """
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Mapping
 import inspect
 import logging
@@ -36,7 +38,9 @@ import aiohttp
 from companion_v2.execution.models import TaskError
 from companion_v2.qzone.protocol import (COOKIE_ACTIONS, COOKIE_DOMAINS, REFERER_ROOT, SECRET_KEYS,
                                          USER_AGENT, QzoneCredential, QzoneRequest, cookie_uin,
-                                         credential_from_cookies, h5_index_request,
+                                         credential_from_cookies, feed_request, h5_index_request,
+                                         is_auth_failure_code, is_auth_failure_status,
+                                         looks_like_auth_failure, response_code,
                                          has_identity_and_secret, parse_cookie_text,
                                          qzonetoken_from_index, redact_secret_text)
 from companion_v2.qzone.transport import TransportOutcome
@@ -294,6 +298,10 @@ class QzoneHttpClient:
         self._tokens = {}
         self._lock = asyncio.Lock()
         self._state = {"source": SOURCE_NONE, "state": STATE_UNKNOWN, "uin_masked": "", "reason": ""}
+        # Fingerprints (hash only) of manual cookies QZone explicitly rejected.
+        # Same text is skipped so OneBot can take over; a re-scan changes the
+        # text, hence the fingerprint, and manual preference resumes by itself.
+        self._rejected_manual: set[str] = set()
 
     def _slot_key(self, self_id: str) -> str:
         cleaned = str(self_id or "").strip()
@@ -417,6 +425,8 @@ class QzoneHttpClient:
     async def _acquire(self, *, budget_seconds=None, action_timeout_seconds=None,
                        self_id="") -> QzoneCredential:
         manual = self._manual_text()
+        if manual and self._manual_fingerprint(manual) in self._rejected_manual:
+            manual = ""
         if manual:
             fields = parse_cookie_text(manual)
             if has_identity_and_secret(fields):
@@ -775,8 +785,69 @@ class QzoneHttpClient:
 
     # -- state -----------------------------------------------------------------------
 
+    @staticmethod
+    def _manual_fingerprint(text: str) -> str:
+        return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+    async def validate_credential(self, credential) -> str:
+        """Really ask QZone whether this session works: "ok" / "auth" / "unknown".
+
+        Acquiring a cookie only proves one exists; a stale manual cookie kept
+        reporting ready until a publish hit code=-3000. One bounded read of the
+        own feed distinguishes an explicit auth rejection (mark manual text as
+        rejected so the next acquire falls through to OneBot) from a network
+        hiccup, which must not condemn a possibly-good session.
+        """
+        if credential is None:
+            return "unknown"
+        try:
+            outcome = await self._exchange(
+                feed_request(credential, uin=credential.uin, num=1),
+                credential, timeout=min(8.0, self._request_timeout))
+        except Exception:
+            return "unknown"
+        if outcome.delivery_unknown or not outcome.text.strip():
+            if is_auth_failure_status(outcome.status):
+                verdict = "auth"
+            else:
+                return "unknown"
+        else:
+            text = outcome.text.strip()
+            if text.startswith("_preloadCallback(") and text.endswith(");"):
+                text = text[len("_preloadCallback("):-2]
+            try:
+                payload = json.loads(text)
+            except (ValueError, TypeError):
+                payload = {}
+            code = response_code(payload) if isinstance(payload, dict) else 0
+            message = ""
+            if isinstance(payload, dict):
+                message = str(payload.get("message") or payload.get("msg") or "")
+            if is_auth_failure_status(outcome.status) or is_auth_failure_code(code) \
+                    or looks_like_auth_failure(message, f"code={code}"):
+                verdict = "auth"
+            elif outcome.ok and code in (0, "0"):
+                verdict = "ok"
+            else:
+                return "unknown"
+        if verdict == "auth" and getattr(credential, "source", "") == SOURCE_MANUAL:
+            manual = self._manual_text()
+            if manual:
+                self._rejected_manual.add(self._manual_fingerprint(manual))
+            self._note("credential.validate", "auth", manual=True)
+        elif verdict == "ok":
+            self._note("credential.validate", "ok",
+                       manual=(getattr(credential, "source", "") == SOURCE_MANUAL))
+        return verdict
+
     def note_auth_failure(self, reason: str, *, self_id: str = "") -> None:
         """Remember why the last call was refused and evict stale cached cookies."""
+        cached, _ = self._cached_slot(self_id=_normalize_self_id(self_id))
+        source = getattr(cached, "source", "") or self._state.get("source")
+        if source == SOURCE_MANUAL:
+            manual = self._manual_text()
+            if manual:
+                self._rejected_manual.add(self._manual_fingerprint(manual))
         self.invalidate_credential(self_id=self_id)
         self._state = {"source": self._state.get("source") or SOURCE_NONE, "state": STATE_FAILED,
                        "uin_masked": self._state.get("uin_masked", ""), "reason": _short(reason)}
