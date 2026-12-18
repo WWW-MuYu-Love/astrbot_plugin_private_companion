@@ -76,6 +76,7 @@ if(!roomHouseStyles.includes(state.roomHouseStyle)){
 }
 const navGroups = [
   ['小屋', [['life','home','house','小屋'],['life','diary','notebook-pen','日记与生活']]],
+  ['帮助', [['manage','help','message-circle-question','我有问题']]],
   ['塑造角色', [['manage','governance','user-round','自我'],['manage','identity','network','关系网'],['manage','identity-people','users-round','用户'],['manage','identity-groups','messages-square','群聊'],['manage','memory','orbit','事实与经历'],['manage','learning','graduation-cap','学习与反思']]],
   ['互动能力', [['manage','perception','scan-eye','感知'],['manage','understanding','brain-circuit','理解'],['manage','decision','brain','决策'],['manage','action','play','行动'],['manage','contact','heart-handshake','主动联系'],['manage','expression','message-square-more','表达'],['manage','output','shapes','产出']]],
    ['连接与运行', [['manage','setup','rocket','首次连接'],['manage','host','power','账号与会话'],['manage','models','sliders-horizontal','模型与连接'],['manage','maintenance','settings-2','治理与维护'],['manage','data','database','资料与维护'],['manage','appearance','palette','外观与设置']]],
@@ -1131,9 +1132,9 @@ function loadRoomEngine(){
   const source=template?.content?.querySelector('script')?.getAttribute('src')
     ||document.querySelector('script[data-voxel-engine]')?.src;
   if(!source)return Promise.reject(new Error('房间布置资源尚未发布'));
-  roomEngineLoad=new Promise((resolve,reject)=>{
+  const load=url=>new Promise((resolve,reject)=>{
     const script=document.createElement('script');
-    script.src=source;
+    script.src=url;
     script.onload=()=>{
       document.documentElement.dataset.roomAsset='';
       if(window.PrivateCompanionHomeRoom3D)resolve();
@@ -1145,7 +1146,9 @@ function loadRoomEngine(){
       reject(new Error('房间布置资源加载失败'));
     };
     document.head.appendChild(script);
-  }).finally(()=>{roomEngineLoad=null;});
+  });
+  const request=window.CompanionProduct?.loadPageAsset;
+  roomEngineLoad=(request?request(source,load):load(source)).finally(()=>{roomEngineLoad=null;});
   return roomEngineLoad;
 }
 function mountVoxelScene(mount){
@@ -1737,7 +1740,7 @@ function renderSectionPanel(id){
     contact:renderContactPage,memory:renderMemoryPage,
     models:renderModelsPage,maintenance:renderMaintenancePage,learning:renderLearningPage,
     phone:renderPhoneUsage,mobile:renderMobileConnection,
-    setup:renderSetupPage,host:renderHostPage,appearance:renderAppearancePage,
+    setup:renderSetupPage,host:renderHostPage,appearance:renderAppearancePage,help:renderHelpPage,
     all:renderAllFunctionsPage,
     data:renderData}[id];
   if(!renderer)return renderHomePanel();
@@ -1746,7 +1749,7 @@ function renderSectionPanel(id){
     : id === 'maintenance' && !['patrol', 'reply-diagnostics', 'delivery-audit', 'soul-sandbox', 'context-editor'].includes(maintenancePane)
       ? `<button class="button small shell-panel-secondary-action" type="button" data-maint-open-patrol>${I('clipboard-check')}<span>每日巡视设置</span></button>`
       : '';
-  const icon=id==='phone'?'smartphone':id==='mobile'?'link-2':'settings-2';
+  const icon=({help:'message-circle-question',phone:'smartphone',mobile:'link-2'})[id]||'settings-2';
   return panelHead(heading,subtitle,icon,button('回到小屋','data-shell-home'),headerActions)
     +`<div class="shell-panel-body">${renderer()}</div>`;
 }
@@ -1940,6 +1943,7 @@ function parkPerceptionPanel(host){
   return true;
 }
 function unmountNonPerceptionPanelWorkspaces(){
+  window.CompanionCepAuthorization?.unmount?.();
   window.CompanionContactPage?.unmount?.();
   window.CompanionLearningPage?.unmount?.();
   window.CompanionBehaviorPage?.unmount?.();
@@ -2351,6 +2355,68 @@ function mountPanelWorkspaces(){
   /* QQ 空间拓展：容器在就挂。挂载只负责「该不该读一次状态」，
      真正的读写与重画都在区块自己的函数里（见 mountQzoneSection）。 */
   guarded('QQ 空间拓展',()=>{if($('#actionQzoneBody'))mountQzoneSection();});
+  const grants=$('#cepAuthorizationWorkspace');
+  guarded('外部插件授权',()=>grants
+    ?window.CompanionCepAuthorization?.mount(grants,{
+      api:(method,path,body)=>product.request(method,path,body,{bypassCache:true}),
+      getTarget:currentPermissionTarget,
+    })
+    :window.CompanionCepAuthorization?.unmount());
+}
+let cepPendingBadgeScope='';
+let cepPendingBadgeSeq=0;
+function applyCepPendingBadge(detail){
+  const count=Math.max(0,Number(detail?.pendingCount)||0);
+  const label=String(detail?.label||(count?`${count} 个扩展待确认`:''));
+  for(const button of document.querySelectorAll?.('[data-shell-section="action"]')||[]){
+    let badge=button.querySelector?.('[data-cep-pending-badge]');
+    if(count>0){
+      if(!badge){
+        badge=document.createElement('span');
+        badge.className='shell-cep-badge';
+        badge.setAttribute('data-cep-pending-badge','');
+        button.append(badge);
+      }
+      badge.textContent=count>9?'9+':String(count);
+      badge.setAttribute('aria-label',label);
+      badge.title=label;
+    }else if(badge){
+      badge.remove();
+    }
+  }
+}
+async function refreshCepPendingBadge(force=false){
+  const target=currentPermissionTarget();
+  const key=target?`${target.target_id}:${target.bot_id}:${target.role_id}`:'';
+  if(!target){
+    cepPendingBadgeScope='';
+    applyCepPendingBadge({pendingCount:0});
+    return;
+  }
+  if(!force&&key===cepPendingBadgeScope)return;
+  if(typeof window.CompanionCepAuthorization?.readPendingBadge!=='function')return;
+  cepPendingBadgeScope=key;
+  const seq=++cepPendingBadgeSeq;
+  try{
+    const summary=await window.CompanionCepAuthorization.readPendingBadge({
+      api:(method,path,body)=>product.request(method,path,body),
+      getTarget:currentPermissionTarget,
+    });
+    if(seq!==cepPendingBadgeSeq)return;
+    if(summary)applyCepPendingBadge(summary);
+  }catch{}
+}
+window.addEventListener?.('companion:cep-permissions-updated',event=>{
+  applyCepPendingBadge(event?.detail||{pendingCount:0});
+});
+window.addEventListener?.('companion:scope-changed',()=>{
+  void refreshCepPendingBadge(false);
+});
+function currentPermissionTarget(){
+  const target=product.target?.(), role=product.windowRole?.(), selected=product.selection?.();
+  if(target?.scope_kind!=='private'||!target.participant_id||target.participant_id==='*'||!role||!selected
+    ||selected.target_id!==target.target_id||selected.bot_id!==target.bot_id||selected.role_id!==role.role_id)return null;
+  return {target_id:target.target_id,bot_id:target.bot_id,role_id:role.role_id};
 }
 /* 界面自己换了主题时通知外观页重读。
    为什么不让调用方直接重挂：重挂会走 unmount→mount，把 root 换成新节点，
@@ -2398,6 +2464,7 @@ function syncStageSpace(){
    家具选择只调 renderShell()，因此帧循环与页面导航共用这个出口。 */
 let shellNavFadeObserver=null;
 let shellStickyRailObserver=null;
+let shellNavFontsReadyBound=false;
 function syncShellNavFade(nav=$('#shellNav')){
   if(!nav)return;
   const maxScroll=Math.max(0,nav.scrollWidth-nav.clientWidth);
@@ -2408,6 +2475,15 @@ function syncShellNavFade(nav=$('#shellNav')){
   }
   nav.dataset.fadeLeft=nav.scrollLeft>2?'1':'0';
   nav.dataset.fadeRight=nav.scrollLeft<maxScroll-2?'1':'0';
+}
+function scheduleShellNavFadeRefresh(nav=$('#shellNav')){
+  if(!nav)return;
+  syncShellNavFade(nav);
+  if(typeof requestAnimationFrame==='function'){
+    requestAnimationFrame(()=>{
+      if(nav.isConnected!==false)syncShellNavFade(nav);
+    });
+  }
 }
 function syncShellStickyMetrics(){
   const rail=$('#homeShell > .rail');
@@ -2430,6 +2506,10 @@ function bindShellNavChrome(nav){
     nav.addEventListener('scroll',()=>syncShellNavFade(nav),{passive:true});
     window.addEventListener('resize',()=>{syncShellStickyMetrics();syncShellNavFade(nav);},{passive:true});
   }
+  if(!shellNavFontsReadyBound&&typeof document!=='undefined'&&document.fonts?.ready&&typeof document.fonts.ready.then==='function'){
+    shellNavFontsReadyBound=true;
+    document.fonts.ready.then(()=>scheduleShellNavFadeRefresh($('#shellNav')),()=>{});
+  }
   if(typeof ResizeObserver==='function'){
     if(!shellNavFadeObserver){
       shellNavFadeObserver=new ResizeObserver(()=>syncShellNavFade($('#shellNav')));
@@ -2442,12 +2522,15 @@ function bindShellNavChrome(nav){
     }
   }
   syncShellStickyMetrics();
-  syncShellNavFade(nav);
+  scheduleShellNavFadeRefresh(nav);
 }
 function renderShellNavigation(){
   const navigationList=$('#navigationList');
   if(navigationList){const nextNav=navigationMarkup();if(navigationList.innerHTML!==nextNav)navigationList.innerHTML=nextNav;}
   const shell=window.CompanionShell;
+  const helpLink=$('.rail-foot [data-shell-section="help"]');
+  if(shell?.section==='help')helpLink?.setAttribute('aria-current','page');
+  else helpLink?.removeAttribute('aria-current');
   const nav=$('#shellNav');
   if(nav){
     const simplePrivate=isSimplePrivateView();
@@ -2474,14 +2557,18 @@ function renderShellNavigation(){
     syncRailTierFiltering();
     bindShellNavChrome(nav);
     window.CompanionPageMotion?.syncNavigation(nav);
-    /* 手机端导航是一条横向滚动带，直接打开某个分区时当前项可能在屏幕外。
-       只在选中分区真正变化时把当前项带到可见范围；数据刷新造成的重复绘制
-       不会打断用户手动横滑查看其它入口。 */
+    /* 只在切换分区时将选中项带入视野，避免数据刷新打断手动滚动。
+       桌面端只滚动中间的配置列表，手机端使用横向导航带。 */
     const navSelectionKey=String(shell?.section||'home');
     if(nav.dataset.selectionKey!==navSelectionKey){
       nav.dataset.selectionKey=navSelectionKey;
       requestAnimationFrame(()=>{
         if(!nav.isConnected||nav.dataset.selectionKey!==navSelectionKey)return;
+        if(activeNavLink?.isConnected&&nav.scrollHeight>nav.clientHeight+1){
+          const navRect=nav.getBoundingClientRect(),linkRect=activeNavLink.getBoundingClientRect();
+          if(linkRect.top<navRect.top)nav.scrollTop+=Math.floor(linkRect.top-navRect.top);
+          else if(linkRect.bottom>navRect.bottom)nav.scrollTop+=Math.ceil(linkRect.bottom-navRect.bottom);
+        }
         if(nav.scrollWidth<=nav.clientWidth+1){nav.scrollLeft=0;syncShellNavFade(nav);return;}
         let left=0;
         if(activeNavLink?.isConnected){
@@ -2567,7 +2654,7 @@ function renderHomeEnvironment(){
       if(arrangementDraft)return false;
       state.scene=scene;syncEnvironment(state);return true;
     },
-    loading:connection.state==='checking'||product.summaryPending(),
+    loading:connection.state==='checking'||Boolean(product.summaryPending?.()),
     requestWeather:(force=false)=>current?.state_api
       ?product.request('GET',product.relative(current.state_api)+'/weather',force?{refresh:'1'}:undefined)
       :Promise.resolve({state:'unavailable'}),
@@ -3175,6 +3262,7 @@ function renderAppearanceSurfaces(){
 }
 const manageTabs=[
   ['all','layout-grid','全部功能'],
+  ['help','message-circle-question','我有问题'],
   ['perception','scan-eye','感知'],['understanding','brain-circuit','理解'],['decision','brain','决策'],['action','play','行动'],['contact','heart-handshake','主动联系'],['expression','message-square-more','表达'],['output','shapes','产出'],['governance','user-round','自我'],
   ['identity','network','关系网'],['identity-people','users-round','用户'],['identity-groups','messages-square','群聊'],['identity-access','shield-check','访问规则'],['identity-feelings','heart-handshake','关系与情感'],['memory','orbit','事实与经历'],['learning','graduation-cap','学习与反思'],['models','sliders-horizontal','模型与连接'],['maintenance','settings-2','治理与维护'],
   ['phone','smartphone','手机使用'],['mobile','link-2','手机端连接'],
@@ -3320,6 +3408,13 @@ const perceptionToc=[
   ['config-injection','layers-3','其他注入'],
 ];
 function restorePerceptionSingleDetails(){
+  const editor=document.querySelector?.('[data-perception-device]:not([hidden])');
+  if(editor){
+    editor.hidden=true;
+    window.CompanionNativeExtensionPanel?.leaveDevice?.(editor);
+  }
+  const workspace=document.getElementById('perceptionConfigWorkspace');
+  if(workspace)delete workspace.dataset.deviceItem;
   (document.querySelectorAll?.('[data-perception-single-hidden]') || []).forEach(node=>{
     node.hidden=node.dataset.perceptionSingleHidden==='1';
     delete node.dataset.perceptionSingleHidden;
@@ -3366,14 +3461,21 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   /* 深链接指向某个折叠块时，先把包含它的竖列分组切出来，否则块虽展开却停在隐藏面板里。 */
   const realityPane=selectedSubpanel?.closest?.('[data-reality-panel]');
   if(realityPane)selectRealitySection(realityPane.dataset.realityPanel);
+  // 识屏权限和观察设置使用同一套挂载点，单项页同时展示这两个分区。
+  const screenSettings=single&&itemId==='device-screen'?document.getElementById('perception-detail-screen'):null;
+  const screenPane=screenSettings?.closest?.('[data-reality-panel]');
+  if(screenPane){
+    screenPane.dataset.perceptionSingleHidden=screenPane.hidden?'1':'0';
+    screenPane.hidden=false;
+  }
   window.__companionMountPerceptionSubpanels?.({modelTab});
   if(single===true){
     /* 功能板条目只显示这一项的详情，不把同一分类的其他折叠块一起摊开。 */
     const details=[...panel.querySelectorAll('details.perception-subpanel')];
     for(const detail of details){
       detail.dataset.perceptionSingleHidden=detail.hidden?'1':'0';
-      detail.hidden=detail!==selectedSubpanel;
-      if(detail===selectedSubpanel)detail.open=true;
+      detail.hidden=detail!==selectedSubpanel&&detail!==screenSettings;
+      if(!detail.hidden)detail.open=true;
     }
     /* 页面可能由多个 config-zone 组成（外部与记录就有资讯、余额、撤回三块）。
        单项模式必须按整个页面收掉同级分区，不能只在当前 panel 内部找。 */
@@ -3399,6 +3501,15 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
     const realityKind=itemId==='device-location'||itemId==='device-phone'?'mobile'
       :itemId==='device-camera'?'camera':'';
     window.CompanionRealityAccess?.focus?.(realityKind);
+    const editor=document.getElementById('perception-editor-'+itemId);
+    if(editor){
+      workspace.dataset.deviceItem=itemId;
+      editor.hidden=false;
+      window.CompanionNativeExtensionPanel?.mount(editor,{
+        extensionId:'reality',device:editor.dataset.perceptionDevice,
+        onApplied:()=>window.CompanionPerceptionOverviewPage?.refreshDevice?.(itemId),
+      });
+    }
     const previewHost=document.getElementById('perceptionSingleItemPreview');
     if(previewHost){
       const markup=window.CompanionPerceptionOverviewPage?.preview?.(itemId)||'';
@@ -3407,8 +3518,8 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   }else{
     const head=document.getElementById('perceptionSingleItemHead');
     if(head)head.hidden=true;
-  const statusChip=document.getElementById('perceptionSingleItemStatus');
-  if(statusChip){statusChip.hidden=true;statusChip.innerHTML='';}
+    const statusChip=document.getElementById('perceptionSingleItemStatus');
+    if(statusChip){statusChip.hidden=true;statusChip.innerHTML='';}
     window.CompanionRealityAccess?.focus?.('');
     const previewHost=document.getElementById('perceptionSingleItemPreview');
     if(previewHost){previewHost.hidden=true;previewHost.innerHTML='';}
@@ -3426,7 +3537,8 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   }
   window.CompanionPerceptionOverviewPage?.select?.(`${id}${selectedSubpanel?':'+selectedSubpanel.id:''}`,{modelTab,itemId});
   if(focus){
-    const focusTarget=subpanelId?anchor.querySelector?.('summary')||target:target||anchor;
+    const focusTarget=single&&workspace?.dataset.deviceItem?document.getElementById('perceptionSingleItemTitle')
+      :subpanelId?anchor.querySelector?.('summary')||target:target||anchor;
     focusTarget?.focus?.({preventScroll:true});
   }
   if(scroll){
@@ -3491,7 +3603,7 @@ function renderPerceptionOriginal(){
         <div class="perception-single-crumb" aria-label="当前位置">
           <span id="perceptionSingleItemGroup" class="perception-single-group">单项配置</span>
           <span class="perception-single-sep" aria-hidden="true">/</span>
-          <strong id="perceptionSingleItemTitle"></strong>
+          <strong id="perceptionSingleItemTitle" tabindex="-1"></strong>
         </div>
         <div class="perception-single-actions">
           <span id="perceptionSingleItemStatus" class="perception-single-status" hidden></span>
@@ -3499,6 +3611,8 @@ function renderPerceptionOriginal(){
         </div>
       </div>
       <div id="perceptionSingleItemPreview" class="perception-single-preview" hidden></div>
+      ${['camera','location','phone','health','mihome'].map(device=>
+        `<div id="perception-editor-device-${device}" class="perception-device-editor" data-perception-device="${device}" hidden></div>`).join('')}
     <div class="perception-config-panels">
       <section class="perception-config-page" id="perception-page-environment" role="tabpanel" aria-labelledby="perception-tab-environment" data-perception-page="config-environment" hidden>
         <header class="perception-config-page-heading"><span>01</span><h2>时空与环境</h2></header>
@@ -5193,6 +5307,7 @@ function renderActionOriginal(){
   const connected=statuses.filter(item=>item.state==='connected').length;
   return `<div class="action-page" data-manifest-ready="${manifestReady}">
     ${renderQzoneSection()}
+    <section id="cepAuthorizationWorkspace" aria-label="外部插件授权"></section>
     <section class="action-capabilities" aria-labelledby="action-capabilities-title">
       <header class="action-capabilities-heading">
         <div><p class="action-kicker action-kicker-light">行动能力</p><h2 id="action-capabilities-title">其他行动能力</h2></div>
@@ -6383,6 +6498,7 @@ function renderAppearancePageOriginal(){
 }
 /* 每页一句用户语言说明它管什么；不再用「配置子类/读写合同」这类内部词汇。 */
 const manageSubtitles={
+  help:'',
   all:'按功能整理全部入口；点卡片进入主页面，点标签直接到对应分段。',
   perception:'',
   understanding:'把消息、图片与关系线索整理成可核对的理解。',
@@ -6413,6 +6529,7 @@ const manageSubtitles={
 const allFunctionsGroups=[
   ['开始与账号',[
     ['setup','rocket','开始使用','首次连接、选择对象与决定发送方式'],
+    ['help','message-circle-question','我有问题','插件 Wiki、QQ 交流群、GitHub 仓库、问题反馈与二次开发指引'],
     ['host','power','账号与会话','Bot 账号、人格映射与会话窗口'],
     ['models','sliders-horizontal','模型与连接','任务模型、备用模型与后台预算'],
     ['phone','smartphone','手机使用','ADB 设备、输入方式与操作范围'],
@@ -7557,6 +7674,130 @@ function renderMaintenancePage(){return renderMaintenancePageOriginal();}
 function renderSetupPage(){return renderSetupPageOriginal();}
 /* 2026-09-30 接回：内容清空期间这一页只渲染一句占位，实现整体保留在 renderHostPageOriginal。挂载点与挂载链从未动过，所以换回名字即可恢复。 */
 function renderHostPage(){return renderHostPageOriginal();}
+function renderHelpPage(){
+  const wiki='https://vue.syuan.org';
+  const repo='https://github.com/menglimi/astrbot_plugin_private_companion';
+  const donation='https://ifdian.net/a/xuhaun';
+  const docs=repo+'/blob/main/docs/';
+  const group='1097283005';
+  const external=(url,label,style='help-link')=>
+    `<a class="${style}" href="${url}" target="_blank" rel="noopener noreferrer"><strong>${label}</strong>${I('arrow-up-right')}</a>`;
+  const address=(value,label)=>`<div class="help-address">
+    <span class="help-value">${value}</span>
+    <button type="button" class="icon-button" data-help-copy="${label}" aria-label="复制${label}" title="复制${label}">${I('copy')}</button>
+  </div>`;
+  const guides=[
+    ['folder-tree','源码结构','定位插件入口、宿主适配层和核心逻辑',docs+'REPOSITORY_LAYOUT.md'],
+    ['panels-top-left','小屋前端','修改页面、构建资源和本地预览',repo+'/blob/main/pages/陪伴小屋/README.md'],
+    ['blocks','独立扩展','通过 CEP v2 联动，独立实现可自选许可',docs+'extension-development.md'],
+    ['git-pull-request','贡献指南','请求合入即默认认可项目许可，保留著作权',docs+'CONTRIBUTING.md'],
+  ];
+  const licenseText=$('#companionLicense')?.content?.textContent?.trim();
+  const qr=window.CompanionLocalQr?.renderSvg(wiki,{ariaLabel:'插件 Wiki 二维码'});
+  return `<div class="help-page">
+    <div class="help-start">
+      <section class="help-wiki">
+        <div>
+          <h3>
+            <a class="help-link" href="${wiki}" target="_blank" rel="noopener noreferrer">
+              <span class="help-wiki-book">${I('book-open')}</span>
+              <strong>先看插件 Wiki</strong>${I('arrow-up-right')}
+            </a>
+          </h3>
+          ${address(wiki,'Wiki 地址')}
+        </div>
+        ${qr?`<figure>${qr}<figcaption>扫码看 Wiki</figcaption></figure>`:''}
+        <div class="help-actions">
+          ${external(wiki+'/guide/quick-start/','首次配置')}
+          ${external(wiki+'/guide/config-location/','查找设置')}
+          ${external(wiki+'/guide/troubleshooting/','故障排查')}
+        </div>
+      </section>
+      <section class="help-group">
+        <h3>${I('messages-square')}QQ 交流群</h3>
+        <div class="help-address">
+          <span class="help-value">${group}</span>
+          <button type="button" class="button primary" data-help-copy="群号">${I('copy')}复制群号</button>
+        </div>
+        <p>打开 QQ，在「找群」里粘贴群号。</p>
+      </section>
+    </div>
+    <section class="help-project">
+      <div class="help-row">
+        <div>
+          <h3>${I('git-branch')}${external(repo,'GitHub 仓库')}</h3>
+          ${address(repo,'仓库地址')}
+        </div>
+        <div class="help-actions">
+          ${external(repo+'/releases','版本发布')}
+          ${external(repo+'/issues','查看已有问题')}
+        </div>
+      </div>
+      <div class="help-row">
+        <div>
+          <h3>${I('bug')}问题反馈</h3>
+          <p>请附上插件和 AstrBot 版本、出错时间、复现步骤及脱敏日志。</p>
+        </div>
+        <div class="help-actions">
+          <a href="#manage/maintenance/diagnostics" class="help-link">${I('stethoscope')}小屋诊断</a>
+          ${external(wiki+'/guide/contact/','反馈模板')}
+          ${external(repo+'/issues/new','提交 Issue','button primary')}
+        </div>
+      </div>
+      <div class="help-row help-support" id="helpSupport">
+        <div>
+          <h3>${I('coffee')}欢迎投喂或点个 Star</h3>
+          ${address(donation,'爱发电地址')}
+        </div>
+        <div class="help-actions">
+          <a class="button" href="${repo}" target="_blank" rel="noopener noreferrer">${I('star')}<strong>去点 Star</strong></a>
+          <a class="button" href="${donation}" target="_blank" rel="noopener noreferrer">${I('heart')}<strong>爱发电自愿投喂</strong></a>
+        </div>
+      </div>
+    </section>
+    <section class="help-development" id="helpDevelopment">
+      <div class="help-row">
+        <h3>${I('code-xml')}二次开发指引</h3>
+        ${external(docs+'README.md','开发文档索引')}
+      </div>
+      <aside class="help-requirements" aria-label="二次开发许可">
+        <details>
+          <summary class="help-row">
+            <strong>${I('scale')}非商业源码共享许可 1.0</strong>
+            <span>许可全文${I('chevron-down')}</span>
+          </summary>
+          ${licenseText
+            ?`<div class="help-license-text" role="region" aria-label="本版本许可全文" tabindex="0">${escapeHTML(licenseText)}</div>`
+            :external(repo+'/blob/main/LICENSE','查看仓库许可')}
+        </details>
+        <ul>
+          <li>对外提供修改版须公开源码</li>
+          <li>仅限非商业用途</li>
+          <li>仅支持自愿捐助</li>
+          <li>不得作为产品卖点</li>
+        </ul>
+      </aside>
+      <div class="help-guides">
+        ${guides.map(([icon,title,description,url])=>`
+          <a href="${url}" target="_blank" rel="noopener noreferrer">
+            ${I(icon)}<div><strong>${title}</strong><p>${description}</p></div>${I('arrow-up-right')}
+          </a>`).join('')}
+      </div>
+    </section>
+  </div>`;
+}
+
+async function copyHelpValue(button){
+  const source=button.closest('.help-address').querySelector('.help-value');
+  const label=button.dataset.helpCopy;
+  if(await copyTextSafe(source.textContent)){
+    toast(label+'已复制');
+    return;
+  }
+  window.getSelection()?.selectAllChildren(source);
+  toast('请手动复制选中的'+label);
+}
+
 function renderAppearancePage(){
   /* 容器 + 挂载点。真正的界面在 appearance-page.js。
      与旧内联面板的差别：那一版把六个主题平铺成两列，选了之后除了色卡上
@@ -7594,10 +7835,12 @@ function renderManage(){
     contact:renderContactPage,memory:renderMemoryPage,models:renderModelsPage,maintenance:renderMaintenancePage,
     phone:renderPhoneUsage,mobile:renderMobileConnection,
     learning:renderLearningPage,setup:renderSetupPage,host:renderHostPage,appearance:renderAppearancePage,data:renderData,
+    help:renderHelpPage,
   };
   const renderer=renderers[manageTab]||renderHostPage;
   if(manageTab==='learning')return `<div class="workspace workspace-learning">${renderer()}</div>`;
   if(manageTab==='output')return pageHeading(label,'',manageHeadingActions())+`<div class="workspace workspace-output">${renderer()}</div>`;
+  if(manageTab==='help')return pageHeading(label,'',manageHeadingActions())+renderer();
   return pageHeading(label,subtitle,manageHeadingActions())+`<div class="workspace">${renderer()}</div>`;
 }
 /* 首次使用：渲染壳，真正的步骤由 setup-guide.js 在挂载后填进来。
@@ -7610,6 +7853,11 @@ function renderManage(){
 function renderSetupPageOriginal(){
   return `<div id="setupGuideHost" class="setup-guide-host">${consoleLoading('正在读取设置状态…')}</div>`;
 }
+/* 两种向导都会在填写过程中重绘，提示播完后记在各自的挂载点上。 */
+document.addEventListener('animationend',event=>{
+  if(event.animationName!=='wiki-underline'||!event.target.matches('.wiki-guide-link'))return;
+  event.target.closest('#setupQuickstartHost, #setupGuideHost')?.setAttribute('data-wiki-shown','');
+});
 function mountSetupGuide(){
   const node=$('#setupGuideHost');
   if(node&&window.CompanionSetup)window.CompanionSetup.mount(node,{onState:({upgrading})=>{
@@ -8062,6 +8310,14 @@ const searchIndex=[
   ['外观与设置','主题、密度、圆角、字号、动效、配置视图与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒','配置视图','新手核心','新手核心 6 项','常用进阶','专家实验室']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
+  ['我有问题','插件 Wiki、QQ 交流群、GitHub 仓库、问题反馈与二次开发指引','message-circle-question','manage','help',
+    {aliases:['帮助','求助','加群','QQ群','群号','交流群','Wiki','插件 Wiki','使用教程','教程','故障排查','仓库地址','GitHub','Issue','反馈','提问']}],
+  ['支持陪伴小屋','前往爱发电自愿投喂，或给 GitHub 仓库点 Star','heart','manage','help',
+    {anchor:'helpSupport',aliases:['爱发电','投喂','赞助','打赏','捐赠','Star','点星','ifdian','afdian']}],
+  ['二次开发指引','二次开发要求、源码结构、小屋前端、独立扩展与贡献指南','code-xml','manage','help',
+    {anchor:'helpDevelopment',aliases:['扩展开发','拓展开发','CEP','二次开发','贡献指南','开发文档','源码结构',
+      '二次开发要求','维护者要求','开源','公开源码','非商业用途','商用','自愿捐助','产品卖点','许可证',
+      '源码共享许可','许可全文','贡献授权','独立联动','LicenseRef-Private-Companion-NC-1.0']}],
 ];
 const configSearchLocations={
   'device.phone':{next:'manage',tab:'phone',root:'#phoneAdbWorkspace'},
@@ -8508,9 +8764,21 @@ function searchableConfigEntries(){
     if(seen.has(key))return null;
     seen.add(key);
     const breadcrumb=[entry.groupTitle||SEARCH_PAGE_LABELS[location.tab]||location.tab,entry.sectionTitle].filter((part,idx,arr)=>part&&arr.indexOf(part)===idx).join(' › ');
-    const aliases=Array.isArray(entry.aliases)?[...entry.aliases]:[];
-    const dottedKey=(entry.group&&entry.field&&!String(entry.field).includes('.')&&!String(entry.group).startsWith('plugin_config.'))
+    const paths=Array.isArray(entry.paths)?entry.paths:[];
+    const originalKey=(entry.group&&entry.field&&!String(entry.field).includes('.')&&!String(entry.group).startsWith('plugin_config.'))
       ?`${entry.group}.${entry.field}`:'';
+    const dottedKey=registry?.canonicalSettingPath?.(entry)||originalKey;
+    const aliases=[...new Set([...(Array.isArray(entry.aliases)?entry.aliases:[]),...paths,
+      ...paths.map(path=>path.slice(path.lastIndexOf('.')+1))].filter(value=>typeof value==='string'&&value))];
+    const expApi=window.CompanionExperiencePresets;
+    const expAliases=[
+      ...(dottedKey?expApi?.settingAliases?.(dottedKey)||[]:[]),
+      ...(expApi?.settingAliases?.(entry.group,entry.field)||[]),
+    ];
+    for(const alias of expAliases){
+      if(!aliases.includes(alias))aliases.push(alias);
+    }
+    if(originalKey&&originalKey!==dottedKey&&!aliases.includes(originalKey))aliases.push(originalKey);
     if(dottedKey&&!aliases.includes(dottedKey))aliases.push(dottedKey);
     const wrapped={kind:'setting',entry:{...entry,aliases,dottedKey:dottedKey||entry.field},location,breadcrumb,
       schemaPaths:String(entry.field||'').includes('.')?[entry.field]:(dottedKey?[dottedKey]:[]),
@@ -8725,6 +8993,19 @@ function handleGlobalSearchKeydown(event){
   }
   if(event.key==='Enter'){
     event.preventDefault();flushSearchRender();
+    if(event.shiftKey&&!event.altKey){
+      const active=visibleSearchResults[activeSearchResultIndex];
+      if(active?.kind==='setting'){
+        const expField=window.CompanionExperiencePresets?.lookupFieldByPath?.(active.location?.nativeConfig?.path||active.entry?.dottedKey||'')
+          ||window.CompanionExperiencePresets?.lookupFieldByPath?.(active.entry?.group,active.entry?.field)||null;
+        if(expField?.canonicalPath&&window.CompanionExperiencePresets?.openExperiencePresetDialog){
+          closeSearch({restoreFocus:false,immediate:true});
+          void window.CompanionExperiencePresets.openExperiencePresetDialog('natural_upgraded',{field:expField.canonicalPath})
+            .then(outcome=>{if(outcome?.message)toast(outcome.message);});
+          return;
+        }
+      }
+    }
     if(event.altKey){
       const active=visibleSearchResults[activeSearchResultIndex];
       const inlineAct=active?.kind==='setting'?active.entry?.inlineAction:active?.kind==='action'?active.action?.inlineAction:'';
@@ -8769,7 +9050,10 @@ function renderSearchRowMarkup(result,index,terms,selected,options={}){
   if(result.kind==='setting'){
     const {entry,location}=result;
     const pageLabels={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',phone:'手机使用',mobile:'手机端连接',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
-    const rootLabel=location.nativeExtension
+    const rootLabel=location.nativeConfig
+      ?(location.nativeConfig.plugin==='astrbot_plugin_memory_companion'?'我会牢牢记住你'
+        :location.nativeConfig.plugin==='astrbot_plugin_map_companion'?'陪伴地图':'陪伴 · 安装默认')
+      :location.nativeExtension
       ?(entry.groupTitle||'原生扩展')
       :(String(entry.group||'').startsWith('plugin_config.')?'插件全局配置':(pageLabels[location.tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([tab])=>tab===location.tab)?.[2])||location.tab));
     const breadcrumb=[rootLabel,entry.sectionTitle].filter((part,idx,arr)=>part&&arr.indexOf(part)===idx).join(' › ');
@@ -8785,12 +9069,17 @@ function renderSearchRowMarkup(result,index,terms,selected,options={}){
       })
       :'';
     const collapsedBadge=isCollapsedBySimplePrivate(location.tab)?'<span class="search-collapsed-badge">精简视图已折叠</span>':'';
-    const live=readSearchLiveStatus(entry);
+    const expField=window.CompanionExperiencePresets?.lookupFieldByPath?.(location.nativeConfig?.path||entry.dottedKey||'')
+      ||window.CompanionExperiencePresets?.lookupFieldByPath?.(entry.group,entry.field)||null;
+    const expBadge=expField
+      ?`<span class="search-exp-badge" role="button" tabindex="-1" data-search-exp-preview="${escapeHTML(expField.canonicalPath)}" title="已收录进「✨ 灵动升级」· 点击或按 Shift+Enter 直达单行对比">✨ 灵动升级</span>`
+      :'';
+    const live=location.nativeConfig?null:readSearchLiveStatus(entry);
     const statusPill=live?`<span class="search-live-pill ${live.on?'is-on':'is-off'}">${escapeHTML(live.label)}</span>`:'';
     const inlineBtn=live&&live.inlineAction
       ?`<span class="search-inline-action" role="button" tabindex="-1" data-search-inline-toggle="${escapeHTML(live.inlineAction)}" title="Alt+Enter 直接切换（零后端副作用）">${escapeHTML(live.toggleLabel||'切换')}</span>`
       :'';
-    const metaHtml=(statusPill||inlineBtn)?`<span class="search-result-meta">${statusPill}${inlineBtn}</span>`:'';
+    const metaHtml=(expBadge||statusPill||inlineBtn)?`<span class="search-result-meta">${expBadge}${statusPill}${inlineBtn}</span>`:'';
     return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(iconName)}</span><span class="search-result-body"><strong><span class="search-result-title">${highlightSearchText(entry.label,hlTerms)}</span>${tierBadge}${collapsedBadge}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(context,hlTerms)}</small>${helpPreview}</span>${metaHtml}<span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
   }
   const [title,description,icon,,tab]=result.data;
@@ -9811,6 +10100,7 @@ async function openSearchPage(data){
     }
     if(opts.roomEditor&&typeof openRoomEditor==='function')openRoomEditor();
     if(opts.openBrandIcon)window.CompanionBrandIcon?.openModal?.();
+    if(opts.anchor)scrollToPageAnchor(opts.anchor);
   });
   return true;
 }
@@ -9846,7 +10136,10 @@ async function openSearchSetting(result){
   const allowed=nav&&typeof nav.then==='function'?await nav:nav;
   if(allowed===false||jump!==tokenTaskSettingsJump)return false;
   if(location.openExperiencePreset&&window.CompanionExperiencePresets?.openExperiencePresetDialog){
-    const outcome=await window.CompanionExperiencePresets.openExperiencePresetDialog(location.openExperiencePreset);
+    const outcome=await window.CompanionExperiencePresets.openExperiencePresetDialog(
+      location.openExperiencePreset,
+      location.experienceField?{field:location.experienceField}:undefined,
+    );
     if(outcome.message)toast(outcome.message);
     return true;
   }
@@ -10063,6 +10356,143 @@ async function openSearchSetting(result){
   });
   return true;
 }
+const NATIVE_CONFIG_PLUGINS=new Set(['astrbot_plugin_private_companion','astrbot_plugin_memory_companion','astrbot_plugin_map_companion']);
+const NATIVE_PLUGIN_TITLES=Object.freeze({
+  astrbot_plugin_private_companion:'我会永远陪着你',
+  astrbot_plugin_memory_companion:'我会牢牢记住你',
+  astrbot_plugin_map_companion:'陪伴地图',
+});
+const CONFIG_PATH_PATTERN=/^[a-zA-Z_]\w*(?:\[\d{1,6}\])?(?:\.[a-zA-Z_]\w*(?:\[\d{1,6}\])?)*$/;
+function renderConfigPathForm(entry,path,message){
+  return `<form class="config-path-form" method="dialog"><h3 id="configPathTitle">${escapeHTML(entry.label)}</h3>
+    <p>${escapeHTML(message)}</p>
+    <label>设置路径<input type="text" readonly data-search-key="${escapeHTML(path)}" value="${escapeHTML(path)}"></label>
+    <div class="config-path-actions"><button type="button" class="button" data-copy-config-path>复制路径</button>
+      <button type="submit" class="button primary">关闭</button></div></form>`;
+}
+function showConfigPath(entry,path,message,related){
+  if(!document.body||typeof document.createElement!=='function')return false;
+  const dialog=document.createElement('dialog');
+  if(typeof dialog.showModal!=='function'){toast(message);return false;}
+  dialog.className='external-url-dialog config-path-dialog';
+  dialog.setAttribute('aria-labelledby','configPathTitle');
+  dialog.innerHTML=renderConfigPathForm(entry,path,message);
+  if(related){
+    const button=document.createElement('button');
+    button.type='button';
+    button.className='button';
+    button.textContent=related.label;
+    button.addEventListener('click',()=>{
+      dialog.close();
+      window.CompanionSettings.openPath(related.path);
+    });
+    dialog.querySelector('.config-path-actions').prepend(button);
+  }
+  dialog.querySelector('[data-copy-config-path]').addEventListener('click',async event=>{
+    const button=event.currentTarget;
+    const input=dialog.querySelector('input');
+    input.focus();input.select();
+    const copied=await copyTextSafe(path,dialog);
+    button.textContent=copied?'已复制 ✓':'已选中，请手动复制';
+  });
+  dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+  document.body.append(dialog);
+  dialog.showModal();
+  const input=dialog.querySelector('input');
+  input.focus({preventScroll:true});
+  applySearchHighlight(input);
+  return false;
+}
+async function openNativeConfig({plugin,path},entry,jump){
+  if(!NATIVE_CONFIG_PLUGINS.has(plugin)||!CONFIG_PATH_PATTERN.test(path))return false;
+  const title=NATIVE_PLUGIN_TITLES[plugin]||'我会永远陪着你';
+  const route=`AstrBot → 插件 → ${title} → 插件配置`;
+  const bridge=window.AstrBotPluginPage;
+  const ticket=navigationIntent;
+  let ready;
+  try{ready=await bridge?.ready?.();}catch{}
+  if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
+  if(!ready?.supportsConfigNavigation||typeof bridge?.navigatePluginConfig!=='function'){
+    return showConfigPath(entry,path,`当前面板不支持直接定位。请到「${route}」按路径查找。`);
+  }
+  if(!await pageLeaveDecision()||ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
+  try{
+    const result=await bridge.navigatePluginConfig(plugin,path);
+    if(result?.navigated===true)return true;
+  }catch{}
+  if(ticket!==navigationIntent||jump!==tokenTaskSettingsJump)return false;
+  return showConfigPath(entry,path,`未能打开「${route}」。请确认插件已启用，配置项仍然可用。`);
+}
+
+// Presets, typed paths and Dashboard deep links share one registry.
+function searchResultForPath(path){
+  const key=String(path||'').replace(/^astrbot_plugin_private_companion\./,'');
+  if(!CONFIG_PATH_PATTERN.test(key))return null;
+  const entries=searchableConfigEntries();
+  const candidates=entries.filter(result=>result.schemaPaths?.includes(key));
+  const direct=candidates.find(item=>item.location.nativeConfig?.path===key)||candidates[0];
+  if(direct)return direct.installation?.location.nativeConfig.path===key?{...direct,...direct.installation}:direct;
+  if(key.includes("[")){
+    const field=key.replace(/^role\.state\./,"").replace(/\.weeks\[([01])\]$/,(_,index)=>index==="0"?".weekFrom":".weekTo");
+    const pattern=field.replace(/\[\d+\]/g,"[]");
+    const target=entries.find(result=>result.entry.indexedPath===pattern&&result.location.stateKind);
+    if(target)return {...target,location:{...target.location,stateField:field}};
+  }
+  const indexed=/^(.+)\[(\d+)\]\.(.+)$/.exec(key);
+  if(indexed){
+    const template=indexed[1]==="endpoints"?"native_v2.output.endpoints":indexed[1];
+    const options=entries.filter(result=>result.location?.template===template&&result.entry.field.endsWith('.'+indexed[3]));
+    if(options.length!==1)return null;
+    const match=options[0],location={...match.location,bindingPath:key,templateIndex:Number(indexed[2])};
+    if(location.nativeConfig)location.nativeConfig={...location.nativeConfig,path:key};
+    if(location.nativeExtension){
+      const target=location.nativeExtension;
+      location.nativeExtension={...target,field:target.field.replace('[]',`[${indexed[2]}]`)};
+    }
+    return {...match,location};
+  }
+  const aliases=entries.filter(result=>result.entry.aliases?.includes(key));
+  return aliases.length===1?aliases[0]:null;
+}
+window.CompanionSettings={
+  async openPath(path){
+    const result=searchResultForPath(path);
+    if(result)return openSearchSetting(result);
+    toast('当前版本未提供此设置，请核对已安装的功能。');
+    return false;
+  },
+  async openPluginConfig(plugin,path,{label='',hint=''}={}){
+    const cleanPlugin=String(plugin||'').trim();
+    const cleanPath=String(path||'').trim();
+    if(!CONFIG_PATH_PATTERN.test(cleanPath)){
+      toast('配置路径格式无效，请检查后重试。');
+      return false;
+    }
+    const entry={label:label||cleanPath};
+    if(NATIVE_CONFIG_PLUGINS.has(cleanPlugin)){
+      const jump=++tokenTaskSettingsJump;
+      return openNativeConfig({plugin:cleanPlugin,path:cleanPath},entry,jump);
+    }
+    return showConfigPath(entry,cleanPath,hint||'请在对应端设置中粘贴此路径查找。');
+  },
+};
+async function followConfigurationLink(){
+  const bridge=window.AstrBotPluginPage;
+  if(!bridge?.ready)return;
+  let path;
+  try{
+    const context=await bridge.ready();
+    path=new URLSearchParams(window.location.search).get('config_path')||context?.query?.config_path;
+  }catch{return;}
+  if(typeof path!=='string'||!CONFIG_PATH_PATTERN.test(path))return;
+  if(document.readyState==='loading')await new Promise(resolve=>document.addEventListener('DOMContentLoaded',resolve,{once:true}));
+  const result=searchResultForPath(path);
+  if(!result||result.location?.nativeConfig){
+    showConfigPath(result?.entry||{label:'设置暂不可用'},path,'此版本没有对应的小屋控件，请在插件配置中核对。');
+    return;
+  }
+  await openSearchSetting(result);
+}
 function openTokenTaskSettings(kind){
   if(typeof kind!=='string'||!kind)return false;
   const target=tokenTaskSettingsFor(kind),jump=++tokenTaskSettingsJump;
@@ -10232,26 +10662,61 @@ function isPopupSandboxed(){
   }catch{return true;}
   return false;
 }
-function copyExternalUrl(url){
-  let copied=false;
-  try{
-    if(typeof document!=='undefined'&&document.body&&typeof document.createElement==='function'){
-      const area=document.createElement('textarea');
-      area.value=url;
-      area.setAttribute('readonly','');
-      area.style.cssText='position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none';
-      document.body.appendChild(area);
-      area.focus();
-      area.select();
-      copied=Boolean(document.execCommand&&document.execCommand('copy'));
-      area.remove();
-    }
-  }catch{}
-  if(copied)return Promise.resolve(true);
-  if(typeof navigator!=='undefined'&&navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){
-    return navigator.clipboard.writeText(url).then(()=>true,()=>false);
+async function copyTextSafe(text,container=null){
+  const value=String(text??'');
+  if(!value)return false;
+  if(typeof window!=='undefined'&&typeof window.CompanionClipboard?.copyText==='function'&&window.CompanionClipboard.copyText!==copyTextSafe){
+    return window.CompanionClipboard.copyText(value,container);
   }
-  return Promise.resolve(false);
+  const doc=typeof document!=='undefined'?document:null;
+  const host=(container&&typeof container.appendChild==='function')?container:doc?.body;
+  if(host&&typeof doc?.createElement==='function'&&typeof doc?.execCommand==='function'){
+    const prevFocus=doc.activeElement;
+    let area=null;
+    try{
+      area=doc.createElement('textarea');
+      area.value=value;
+      area.setAttribute?.('readonly','');
+      area.setAttribute?.('aria-hidden','true');
+      area.tabIndex=-1;
+      if(area.style)area.style.cssText='position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none';
+      host.appendChild(area);
+      area.focus?.({preventScroll:true});
+      area.select?.();
+      area.setSelectionRange?.(0,value.length);
+      if(doc.execCommand('copy'))return true;
+    }catch{}finally{
+      try{if(typeof area?.remove==='function')area.remove();else if(area)host.removeChild?.(area);}catch{}
+      try{if(prevFocus&&prevFocus!==area&&typeof prevFocus.focus==='function')prevFocus.focus({preventScroll:true});}catch{}
+    }
+  }
+  if(typeof navigator==='undefined'||typeof navigator?.clipboard?.writeText!=='function')return false;
+  const policy=doc?.permissionsPolicy||doc?.featurePolicy;
+  if(typeof policy?.allowsFeature==='function'){
+    try{if(!policy.allowsFeature('clipboard-write'))return false;}catch{return false;}
+  }
+  let inIframe=false;
+  try{inIframe=typeof window!=='undefined'&&window.self!==window.top;}catch{inIframe=true;}
+  if(inIframe){
+    let allowed=false;
+    try{
+      const allowAttr=window.frameElement?.getAttribute?.('allow');
+      if(typeof allowAttr==='string'&&/\bclipboard-write\b/i.test(allowAttr))allowed=true;
+    }catch{}
+    if(!allowed&&typeof navigator?.permissions?.query==='function'){
+      try{const perm=await navigator.permissions.query({name:'clipboard-write'});allowed=perm?.state==='granted';}catch{allowed=false;}
+    }
+    if(!allowed)return false;
+  }else if(typeof navigator?.permissions?.query==='function'){
+    try{const perm=await navigator.permissions.query({name:'clipboard-write'});if(perm?.state==='denied')return false;}catch{}
+  }
+  try{await navigator.clipboard.writeText(value);return true;}catch{return false;}
+}
+if(typeof window!=='undefined'&&!window.CompanionClipboard){
+  window.CompanionClipboard={copyText:copyTextSafe};
+}
+function copyExternalUrl(url,container=null){
+  return copyTextSafe(url,container);
 }
 function showExternalUrlFallback(url){
   if(typeof document==='undefined'||!document.body)return;
@@ -10271,7 +10736,7 @@ function showExternalUrlFallback(url){
   </div>`;
   dialog.querySelector('[data-ext-close]')?.addEventListener('click',()=>dialog.close());
   dialog.querySelector('[data-ext-copy]')?.addEventListener('click',async()=>{
-    const ok=await copyExternalUrl(url);
+    const ok=await copyExternalUrl(url,dialog);
     toast(ok?'已复制原文链接，粘贴到地址栏即可打开':'请全选上方链接按 Ctrl+C 复制');
     if(ok)dialog.close();
   });
@@ -10308,6 +10773,7 @@ function openExternalUrl(url,triggerEl){
 window.CompanionExternalLink={open:openExternalUrl,isPopupSandboxed};
 document.addEventListener('click',event=>{
   const el=event.target.closest('button,a');if(!el)return;
+  if(el.dataset.helpCopy&&el.closest('.help-address')){void copyHelpValue(el);return;}
   if(el.matches?.('a[target="_blank"][href]')&&!event.defaultPrevented&&event.button===0
       &&!event.metaKey&&!event.ctrlKey&&!event.shiftKey&&!event.altKey){
     const href=el.getAttribute('href')||'';
@@ -10338,6 +10804,13 @@ document.addEventListener('click',event=>{
       });
       return;
     }
+  }
+  if(el.hasAttribute('data-agenda-regenerate-plan')){
+    event.preventDefault();
+    void product.regenerateSchedule?.({mode:'daily',refresh:true}).then(outcome=>{
+      if(outcome?.message&&!outcome.stale)toast(outcome.message);
+    });
+    return;
   }
   if(el.hasAttribute('data-sleep-schedule-jump')){
     event.preventDefault();
@@ -10483,9 +10956,11 @@ document.addEventListener('click',event=>{
   if(el.dataset.realityTab){selectRealitySection(el.dataset.realityTab);return;}
   if(el.dataset.perceptionFocus || el.dataset.perceptionTab){
     const id=el.dataset.perceptionFocus||el.dataset.perceptionTab;
-    activatePerceptionTab(id,{scroll:true});return;
+    activatePerceptionTab(id,{scroll:true});
+    if(el.dataset.modelTaskFocus)window.CompanionModelsPage?.focusTask?.(el.dataset.modelTaskFocus);
+    return;
   }
-  if(el.dataset.copyPerception||el.dataset.copyAddress){const input=document.getElementById(el.dataset.copyPerception?'perception-url-'+el.dataset.copyPerception:el.dataset.copyAddress);if(!input)return;const message=el.dataset.copyPerception?'配置地址已复制':'页面地址已复制';const copy=async()=>{try{await navigator.clipboard.writeText(input.value);toast(message);}catch{input.focus();input.select();toast('地址已选中，请手动复制');}};copy();return;}
+  if(el.dataset.copyPerception||el.dataset.copyAddress){const input=document.getElementById(el.dataset.copyPerception?'perception-url-'+el.dataset.copyPerception:el.dataset.copyAddress);if(!input)return;const message=el.dataset.copyPerception?'配置地址已复制':'页面地址已复制';const copy=async()=>{const copied=await copyTextSafe(input.value,el.closest?.('dialog'));if(copied){toast(message);}else{input.focus();input.select();toast('地址已选中，请手动复制');}};copy();return;}
   if(el.dataset.builtinExtensionAction){runBundledExtensionAction(el.dataset.builtinExtension,el.dataset.builtinExtensionAction);return;}
   if(el.dataset.productProvider){showDetail('cap-'+el.dataset.productProvider);return;}
   if(el.dataset.productLife){showDetail(el.dataset.productLife==='sleep'?'sleep':'reading');return;}
@@ -10685,6 +11160,18 @@ document.addEventListener('click',event=>{
   if(el.dataset.capAction){const [key,action]=el.dataset.capAction.split(':');if(!capabilities.some(c=>c[0]===key)||state.modules[key]==='planned')return;state.modules[key]=({pause:'paused',enable:initial.modules[key],restore:initial.modules[key],remove:'removed'})[action]||state.modules[key];saved('本地预览状态已更新，真实插件配置未改变');refreshHomeCapabilities();showDetail('cap-'+key);return;}
   if(el.dataset.toggleActivity!==undefined){state.activityPaused=!state.activityPaused;saved(state.activityPaused?'示例活动已暂停，阅读位置保留':'示例活动已继续');render();showDetail('activity-reading');return;}
   if(el.dataset.searchResult!==undefined){
+    const expPreview=event.target?.closest?.('[data-search-exp-preview]');
+    if(expPreview){
+      event.preventDefault();
+      event.stopPropagation();
+      const previewPath=expPreview.dataset.searchExpPreview||'';
+      closeSearch({restoreFocus:false,immediate:true});
+      if(previewPath&&window.CompanionExperiencePresets?.openExperiencePresetDialog){
+        void window.CompanionExperiencePresets.openExperiencePresetDialog('natural_upgraded',{field:previewPath})
+          .then(outcome=>{if(outcome?.message)toast(outcome.message);});
+      }
+      return;
+    }
     const inlineToggle=event.target?.closest?.('[data-search-inline-toggle]');
     if(inlineToggle){
       event.preventDefault();
@@ -10997,5 +11484,6 @@ armHomeAgendaClock();
 window.addEventListener("companion:modules-ready", () => {
   try { render(); } catch (error) { console.warn("[CompanionV2] 页面模块补载后重绘失败", error); }
   warmSearchCatalogWhenIdle();
+  void refreshCepPendingBadge(false);
 }, {once: true});
 warmSearchCatalogWhenIdle();
