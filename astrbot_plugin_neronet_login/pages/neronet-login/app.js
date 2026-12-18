@@ -1,5 +1,5 @@
 "use strict";
-/* NeroNet 登录入口（独立插件版）：逻辑照搬陪伴小屋旧入口。
+/* NapCat 登录入口（独立插件版）：逻辑照搬陪伴小屋旧入口。
  * 等待扫码/未登录期间每 3 秒自动重读状态：新码一同步就显示，
  * 码过期自动换新码不用手动刷新，扫码成功自动跳已登录并刷新凭据；
  * 已登录后停止轮询。退出期间每 5 秒重读一次（最多约 90 秒）。
@@ -177,7 +177,7 @@
     }
     state.mode = "qr";
     notice("正在退出登录，稍等会重新出二维码。");
-    /* 宿主脚本停 QQ、清登录态、重启 NeroNet 要几十秒。退出期间保持 busy，
+    /* 宿主脚本停 QQ、清登录态、重启 NapCat 要几十秒。退出期间保持 busy，
        每 5 秒重新读取一次，等它真的变成未登录（或最多约 60 秒），
        然后自动刷新凭据清掉旧账号状态，不用再手动点。 */
     for (let i = 0; i < 18; i++) {
@@ -238,8 +238,10 @@
     $("qz-cred-btn").disabled = qz.busy;
     $("qz-cred-btn").textContent = qz.busy && qz.action === "credentials" ? "正在刷新…" : "刷新凭据";
     $("qz-logout-btn").disabled = qz.busy || !qzLoggedIn;
-    $("qz-logout-btn").textContent = qz.confirmLogout ? "确认退出空间" : "退出登录";
+    $("qz-logout-btn").textContent = qz.confirmLogout ? "确定" : "退出登录";
     $("qz-logout-btn").classList.toggle("danger", qz.confirmLogout);
+    $("qz-logout-cancel-btn").hidden = !qz.confirmLogout;
+    $("qz-logout-cancel-btn").disabled = qz.busy;
   }
   function scheduleQzonePoll() {
     if (qzTimer) { clearTimeout(qzTimer); qzTimer = null; }
@@ -430,6 +432,9 @@
     qz.mode = ""; paintQzone();
     qzNotice("空间凭据已刷新。");
     void load();
+  });
+  $("qz-logout-cancel-btn").addEventListener("click", () => {
+    qz.confirmLogout = false; paintQzone();
   });
   $("qz-logout-btn").addEventListener("click", async () => {
     if (!qz.confirmLogout) { qz.confirmLogout = true; paintQzone(); return; }

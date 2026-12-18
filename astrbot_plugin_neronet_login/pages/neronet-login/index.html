@@ -10,11 +10,11 @@
 <body>
 <main class="card" aria-busy="true" id="card">
   <h1>QQ</h1>
-  <p class="sub">机器人 QQ 单独登录（NeroNet），管聊天收发。</p>
+  <p class="sub">机器人 QQ 单独登录（NapCat），管聊天收发。</p>
   <div id="body"><p class="hint" role="status">正在读取 QQ 登录状态…</p></div>
   <p class="notice" id="notice" hidden></p>
   <div class="pw" id="qq-pw" hidden>
-    <p class="sub">或账号密码登录（NeroNet 无此接口，QQ 只能扫码）</p>
+    <p class="sub">或账号密码登录（NapCat 无此接口，QQ 只能扫码）</p>
     <input id="qq-uin" inputmode="numeric" autocomplete="off" placeholder="QQ 号">
     <input id="qq-password" type="password" autocomplete="off" placeholder="QQ 密码">
     <div class="captcha" id="qq-captcha-row">
@@ -58,9 +58,10 @@
     <button type="button" id="qz-reget-btn">重新获取</button>
     <button type="button" id="qz-cred-btn">刷新凭据</button>
     <button type="button" id="qz-logout-btn">退出登录</button>
+    <button type="button" id="qz-logout-cancel-btn" hidden>取消</button>
   </div>
 </main>
 <script src="/api/plugin/page/bridge-sdk.js" defer></script>
-<script src="./app.js?v=20261217-napcat128" defer></script>
+<script src="./app.js?v=20261217-napcat129" defer></script>
 </body>
 </html>
