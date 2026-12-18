@@ -15,6 +15,7 @@ from logging import getLogger
 from pathlib import Path
 from time import monotonic
 import json
+import threading
 import traceback
 
 from companion_v2.agenda.background import AgendaBackground, AgendaDispatchPolicy, OWNER as AGENDA_OWNER
@@ -437,8 +438,10 @@ class CompanionApplication:
         self.phone_actions = PhoneActionService(runtime, notify=self.notify, settings_reader=self.phone_settings)
         self.outbound = OutboundDelivery(runtime, sender, (
             DeliveryOwner(AGENDA_OWNER, "reminder.deliver", lambda request, at: self.agenda_background.delivery_text(request, at),
-                lambda request, at: self.agenda_background.history_text(request, at)),
-            DeliveryOwner(CONTACT_GROUP, CONTACT_GROUP, self.proactive.delivery_text, self.proactive.history_text),
+                lambda request, at: self.agenda_background.history_text(request, at),
+                history_prefetch=lambda requests, context, at: self.agenda_background.prefetch_history(requests, context, at)),
+            DeliveryOwner(CONTACT_GROUP, CONTACT_GROUP, self.proactive.delivery_text, self.proactive.history_text,
+                history_prefetch=self.proactive.prefetch_history),
             DeliveryOwner(FALLBACK_OWNER, "conversation.reply", lambda request, at: self.image_fallback.read(request, at)),
             DeliveryOwner(PHONE_NOTICE_OWNER, PHONE_KIND, self.phone_actions.delivery_content,
                 self.phone_actions.history_text, history_keys=self.phone_actions.current_notice_keys),
@@ -682,7 +685,7 @@ class CompanionApplication:
         self.messages.acquaintance.settings = self.acquaintance_settings
         self.role_attention.settings = self.acquaintance_settings
         self.cross_window = RoleAwareness(runtime, acquaintance=self.messages.acquaintance,
-                                          source_validator=self.messages.sources)
+                                          source_validator=self.messages.sources, recalled=self.messages.recalls.recalled)
         self.messages.cross_window = self.cross_window
         self.messages.cross_window_context = ConversationAwarenessContext(self.cross_window)
         self.generator = LocalReplyGenerator(self.messages, self.gateway, split=split, segmentation=segmentation,
@@ -714,6 +717,8 @@ class CompanionApplication:
         self._next_contact_delivery_check = 0.0
         self._workers = {}
         self._post_delivery_tasks = set()
+        self._confirmed_in_receipt_tx = set()
+        self._confirmed_in_receipt_tx_lock = threading.Lock()
         self._last_reconcile_contact_stats = {"confirmed_scanned": 0, "reactions_scanned": 0}
         self.on_background_delivery_confirmed = None
         self.on_driver_fault = None
@@ -1067,6 +1072,8 @@ class CompanionApplication:
             # A confirmed platform receipt remains valid if accounting fails.
             self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
 
+    _POST_DELIVERY_SCHEDULED = object()
+
     def _spawn_post_delivery_task(self, coro, *, label="post_delivery"):
         """Track a bounded async side-channel task on the active loop without leaking."""
         try:
@@ -1079,6 +1086,10 @@ class CompanionApplication:
             return None
 
         def _attach():
+            if loop.is_closed() or self._storage_closed:
+                if hasattr(coro, "close"):
+                    coro.close()
+                return None
             task = loop.create_task(coro)
             self._post_delivery_tasks.add(task)
 
@@ -1104,7 +1115,8 @@ class CompanionApplication:
         if current_loop is loop:
             return _attach()
         try:
-            loop.call_soon_threadsafe(_attach)
+            handle = loop.call_soon_threadsafe(_attach)
+            return handle if handle is not None else self._POST_DELIVERY_SCHEDULED
         except RuntimeError:
             if hasattr(coro, "close"):
                 coro.close()
@@ -1301,7 +1313,12 @@ class CompanionApplication:
                 )
 
     def _mark_contact_sent(self, delivery_id, *, live_delivery: bool = True):
-        self.proactive.delivery_confirmed(delivery_id)
+        with self._confirmed_in_receipt_tx_lock:
+            already_confirmed = delivery_id in self._confirmed_in_receipt_tx
+            if already_confirmed:
+                self._confirmed_in_receipt_tx.discard(delivery_id)
+        if not already_confirmed:
+            self.proactive.delivery_confirmed(delivery_id)
         reaction_ok = self._record_reaction_sent(delivery_id)
         if not live_delivery:
             self.agenda_background.release_queue_pressure(at=self.now())
@@ -1318,6 +1335,18 @@ class CompanionApplication:
     def _record_contact_delivery_receipt(self, request, receipt):
         if request.owner == CONTACT_GROUP:
             self.proactive.record_delivery_receipt(request, receipt)
+            if receipt.status == "delivered":
+                try:
+                    self.proactive.delivery_confirmed(receipt.part_id)
+                    with self._confirmed_in_receipt_tx_lock:
+                        if len(self._confirmed_in_receipt_tx) > 512:
+                            self._confirmed_in_receipt_tx.clear()
+                        self._confirmed_in_receipt_tx.add(receipt.part_id)
+                except Exception as error:
+                    logger.warning(
+                        "[CompanionV2] 主动投递事务内确认续排降级 delivery=%s error_type=%s",
+                        receipt.part_id, type(error).__name__,
+                    )
         elif request.owner == AGENDA_OWNER and receipt.status in ("not_sent", "failed", "cancelled", "expired", "dead_letter"):
             self.agenda_background.on_delivery_terminal_failure(
                 request, reason=receipt.failure_code or receipt.status, at=self.now(),
@@ -1376,6 +1405,11 @@ class CompanionApplication:
         from companion_v2.storage.tuning_config import active_telemetry_ttl_days
 
         now_at = self.now()
+        from companion_v2.references.album_schedule import advance_album_schedules
+        try:
+            advance_album_schedules(self, now_at)
+        except Exception as error:
+            logger.warning("[CompanionV2] 定期检查相册副本失败 error_type=%s", type(error).__name__)
         ttl_days = active_telemetry_ttl_days(default=DEFAULT_TELEMETRY_TTL_DAYS)
         task_retention_days = max(DEFAULT_RETENTION_DAYS, int(ttl_days))
         archive_stats = archive_cold_telemetry(self.runtime, ttl_days=ttl_days, now=now_at)
@@ -1614,7 +1648,30 @@ class CompanionApplication:
                 self.role_attention.finish(lease)
         if result.result_ref:
             self._mark_reaction_sent(result.result_ref)
+        if result.status == "succeeded" and run.task.spec.context.scope.kind is ScopeKind.PRIVATE:
+            await self._consume_private_rest_backlog_after_reply(run.task.spec.context)
         return result
+
+    async def _consume_private_rest_backlog_after_reply(self, context):
+        """Clear any wake backlog once a real-time private reply is delivered while awake."""
+        if self._storage_closed or context is None or context.scope.kind is not ScopeKind.PRIVATE:
+            return
+
+        def _consume_sync():
+            from companion_v2.role_work.life import rest_gate
+
+            now = self.now()
+            if rest_gate.active_sleep_execution(self.runtime, context, now=now)["resting"]:
+                return ()
+            return rest_gate.consume(self.runtime, context, now=now, force=True)
+
+        try:
+            await asyncio.to_thread(_consume_sync)
+        except Exception as exc:
+            logger.warning(
+                "[CompanionV2] 私聊回复后清算睡眠积压失败 error_type=%s",
+                type(exc).__name__,
+            )
 
     async def _run_in_thread(self, fn, *args, **kwargs):
         """Run blocking maintenance off-loop while tracking the worker thread for safe shutdown."""

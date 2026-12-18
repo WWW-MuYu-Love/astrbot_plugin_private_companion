@@ -52,7 +52,6 @@ from companion_v2.role_work.soul_profile import (
     extract_soul_profile_heuristic,
     read_soul_profile_enabled,
     should_decoupled_auto_voice,
-    should_decoupled_pre_poke,
     soul_owner_key,
 )
 from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
@@ -95,7 +94,8 @@ from .platform_circuit import ProactivePlatformCircuit
 from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
-from .prompts import (_recent_timing, contact_output, dedup_guidance, extract_proactive_self_check,
+from .prompts import (_recent_timing, coerce_contact_decision_data, contact_output, dedup_guidance,
+                      extract_proactive_self_check,
                       history_round_groups, local_time_fields, news_presentation_instruction,
                       normalize_contact_decision_data, parse_contact_json_object, prompt_sections, request_for)
 from . import rhythm as proactive_rhythm
@@ -279,6 +279,9 @@ def role_state_for_prompt(summary, purpose, *, injection_mode="full", intensity=
             exec_state = sleep.get("state")
             if isinstance(exec_state, str) and exec_state in ("awake", "sleeping", "interrupted"):
                 result["sleep_execution"] = {"state": exec_state}
+                note = sleep.get("sleep_progress_note")
+                if isinstance(note, str) and note.strip():
+                    result["sleep_execution"]["sleep_progress_note"] = note.strip()
             else:
                 result.pop("sleep_execution", None)
     return result or None
@@ -1589,33 +1592,35 @@ class ProactiveContacts:
                                      (*delivered_params, cutoff, now_stamp)) is not None:
                 return True
 
-        # 2. Recent proactive attempt task (excluding diagnostic admin tests and skipped drafts unless include_skips=True).
+        # 2. Only when ``include_skips=True`` (ordinary slot base-interval pacing after
+        # a clean model ``skip``), also pace cleanly succeeded skipped drafts.
+        # Crashed, failed, cancelled, expired, or undelivered proactive tasks NEVER
+        # occupy cross-trigger or cross-plugin cooldown: only confirmed deliveries
+        # (checked above) trigger ``contact_recent_cooldown``.
+        if not include_skips:
+            return False
         diag_like = f"{DIAGNOSTIC_TASK_PREFIX}%"
-        if include_skips:
-            task_sql = """SELECT t.created_at AS at FROM execution_tasks t
-                WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?"""
-            task_params = [context.key, CONTACT_KIND, diag_like]
-        else:
-            task_sql = """SELECT t.created_at AS at FROM execution_tasks t
-                LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
-                WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?
-                  AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
-                  AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'"""
-            task_params = [context.key, CONTACT_KIND, diag_like]
-            if exclude_contact_id:
-                task_sql += " AND COALESCE(c.contact_id, '') != ?"
-                task_params.append(exclude_contact_id)
+        task_sql = """SELECT t.created_at AS at FROM execution_tasks t
+            JOIN proactive_contacts c ON c.task_id = t.task_id
+            WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?
+              AND t.state = 'succeeded'
+              AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
+              AND json_extract(c.record_json, '$.decision') = 'skip'"""
+        task_params = [context.key, CONTACT_KIND, diag_like]
+        if exclude_contact_id:
+            task_sql += " AND COALESCE(c.contact_id, '') != ?"
+            task_params.append(exclude_contact_id)
         if excluded_tasks:
             excl_placeholders = ",".join("?" for _ in excluded_tasks)
             task_sql += f" AND t.task_id NOT IN ({excl_placeholders})"
             task_params.extend(excluded_tasks)
-        latest_task = cached_read(
+        latest_skip = cached_read(
             self.runtime,
-            ("proactive.cooldown_task", context.key, include_skips, exclude_contact_id, excluded_tasks),
+            ("proactive.cooldown_skip_task", context.key, exclude_contact_id, excluded_tasks),
             frozenset({"execution_tasks", "proactive_contacts"}),
             lambda: self.runtime.read_one(task_sql + " ORDER BY t.created_at DESC LIMIT 1", tuple(task_params)),
         )
-        return latest_task is not None and latest_task["at"] > cutoff
+        return latest_skip is not None and latest_skip["at"] > cutoff
 
     def other_contact_sent_since(self, context, created_at, at, *, exclude_contact_id, cooldown):
         """True if another proactive contact delivered or won dispatch within ``cooldown``."""
@@ -2079,6 +2084,23 @@ class ProactiveContacts:
         if request.owner != GROUP:
             return
         self._record_reminder_delivery_failure(request, reason=reason)
+        if request.sequence > 0 and request.context.scope.kind is ScopeKind.PRIVATE:
+            row = self.runtime.read_one(
+                "SELECT record_json FROM proactive_contacts WHERE contact_id = ?",
+                (request.source_ref,),
+            )
+            if row is not None:
+                try:
+                    data = json.loads(row["record_json"])
+                except (TypeError, ValueError):
+                    data = None
+                if isinstance(data, dict):
+                    self._consume_morning_rest_backlog(
+                        request.context,
+                        data,
+                        contact_id=request.source_ref,
+                        delivery_id=request.delivery_id,
+                    )
 
     def _record_reminder_delivery_failure(self, request, *, reason: str = "delivery_failed"):
         reminder_events = getattr(self.schedule, "reminder_events", None) if self.schedule is not None else None
@@ -3344,36 +3366,42 @@ class ProactiveContacts:
                         logger.warning("V2 proactive expression feedback staging failed: %s", type(error).__name__)
                 completion = await self.gateway.generate(run, request)
                 if completion.draft is None:
-                    raise ValueError("contact generation requires a final decision or body")
+                    raise TaskError("contact_output_invalid", "contact generation requires a final decision or body")
                 try:
                     decision_data = (
-                        write_output(completion.draft.text, job.plan["decision_confidence"])
+                        write_output(completion.draft.text, job.plan["decision_confidence"], tolerate_minor=True)
                         if job.plan is not None
                         else parse_contact_json_object(completion.draft.text, required_keys=("decision", "text"))
                     )
                 except json.JSONDecodeError as error:
                     # A model that answers prose instead of the sealed JSON contract
-                    # used to raise here, which the supervisor could only report as
-                    # ``unhandled_exception`` — the same word for a crash and for one
-                    # malformed answer. The round degrades instead: nothing is sent
-                    # for this opportunity and the reason is on the record. Only an
-                    # unreadable document degrades; a document that parses but breaks
-                    # the contract below still fails, because that is a real defect.
-                    # The body itself never reaches the log, only its size and where
-                    # the parser stopped.
+                    # degrades cleanly: nothing is sent for this opportunity and the
+                    # reason is on the record.
                     logger.warning("V2 主动联系模型的回答不是合法 JSON，本轮按不发送处理 task=%s plan=%s "
                                    "raw_chars=%d error_pos=%s error=%s", run.task.task_id,
                                    job.plan is not None, len(completion.draft.text),
                                    getattr(error, "pos", None), error)
                     decision_data = {"decision": "skip", "text": "", "skip_reason": "other",
                                      "decision_confidence": 0.0}
+                except ValueError as error:
+                    logger.warning("[CompanionV2] 主动联系输出契约校验失败 task=%s plan=%s raw_chars=%d detail=%s",
+                                   run.task.task_id, job.plan is not None, len(completion.draft.text), error)
+                    raise TaskError("contact_output_invalid", str(error)) from error
             alert_records = ([record for record in records if record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER]
                              if source_origin is not None and "official_alert_event" in source_origin else [])
             if source_origin is not None and "official_alert_event" in source_origin and len(alert_records) != 1:
                 raise TaskError("contact_official_alert_invalid", "official alert attribution source is unavailable")
             alert_material = json.loads(alert_records[0].payload) if alert_records else None
-            body, reaction_intent = contact_output(json.dumps(decision_data, ensure_ascii=False),
-                                                    official_alert=alert_material)
+            decision_data = coerce_contact_decision_data(decision_data, official_alert=alert_material)
+            try:
+                body, reaction_intent = contact_output(json.dumps(decision_data, ensure_ascii=False),
+                                                        official_alert=alert_material,
+                                                        tolerate_minor=True)
+            except ValueError as error:
+                raw_chars = len(completion.draft.text) if completion.draft is not None else 0
+                logger.warning("[CompanionV2] 主动联系输出契约校验失败 task=%s plan=%s raw_chars=%d detail=%s",
+                               run.task.task_id, job.plan is not None, raw_chars, error)
+                raise TaskError("contact_output_invalid", str(error)) from error
             decision_data = normalize_contact_decision_data(decision_data)
             if body is not None and job.diagnostic_image_intent is not None:
                 reaction_intent = job.diagnostic_image_intent
@@ -4040,6 +4068,26 @@ class ProactiveContacts:
             raise TaskError("contact_draft_unavailable", "original contact spacing mode changed")
         return part_gap_seconds(settings, part_text, f"{contact_id}:{sequence}")
 
+    def _consume_morning_rest_backlog(self, context, data, *, contact_id: str, delivery_id: str) -> bool:
+        """Consume held private rest backlog once a morning/wake catch-up contact has been delivered."""
+        if context.scope.kind is not ScopeKind.PRIVATE or not isinstance(data, dict):
+            return False
+        if data.get("decision") == "skip":
+            return False
+        morning_marker = (data.get("automatic_origin") or {}).get("morning_event")
+        if not (isinstance(morning_marker, dict)
+                and morning_marker.get("action") in ("role_morning", "wake_backlog")):
+            return False
+        try:
+            from companion_v2.role_work.life import rest_gate
+            return bool(rest_gate.consume(self.runtime, context, now=self.tasks.now(), force=True))
+        except Exception as error:
+            logger.warning(
+                "V2 proactive wake backlog consume failed contact=%s delivery=%s error_type=%s",
+                contact_id, delivery_id, type(error).__name__,
+            )
+            return False
+
     def delivery_confirmed(self, delivery_id):
         """Queue one next part after a trusted receipt, or recover the same step after restart."""
         try:
@@ -4065,6 +4113,12 @@ class ProactiveContacts:
                 except Exception as error:
                     logger.warning("V2 proactive expression receipt unavailable: %s", type(error).__name__)
             if original.sequence == len(parts) - 1:
+                self._consume_morning_rest_backlog(
+                    original.context,
+                    data,
+                    contact_id=original.source_ref,
+                    delivery_id=delivery_id,
+                )
                 reminder_marker = reminder_voice_marker(data.get("automatic_origin"))
                 reminder_events = (
                     getattr(self.schedule, "reminder_events", None)
@@ -4088,40 +4142,57 @@ class ProactiveContacts:
                 )
             if (original.sequence == len(parts) - 1 or self.tasks.now() >= deadline
                     or data.get("interrupted_at")):
+                if original.sequence < len(parts) - 1:
+                    self._consume_morning_rest_backlog(
+                        original.context,
+                        data,
+                        contact_id=original.source_ref,
+                        delivery_id=delivery_id,
+                    )
                 return False
             router = getattr(self.delivery, "private_account_router", None)
             actual = router.actual_context(delivery_id) if router is not None else None
+            stopped_mid_burst = False
             with self.runtime.transaction() as connection:
                 if (contact_window_input_changed(self.runtime, original.context, data)
                         or (actual is not None and contact_window_input_changed(self.runtime, actual, data))):
                     connection.execute("""UPDATE proactive_contacts
                         SET record_json = json_set(record_json, '$.interrupted_at', ?)
                         WHERE contact_id = ?""", (stamp(self.tasks.now()), original.source_ref))
-                    return False
-                previous_at, previous_text = None, ""
-                for sequence in range(len(parts)):
-                    probe = self._part_request(original.source_ref, original.context, data, sequence, opened_at)
-                    current = self.runtime.read_one("SELECT * FROM background_deliveries WHERE delivery_id = ?",
-                                                    (probe.delivery_id,))
-                    if current is not None:
-                        saved = DeliveryRequest.restore(current["request_json"])
-                        if (saved.sequence != sequence or saved.part_count != len(parts)
-                                or saved.payload_hash != parts[sequence]["payload_hash"]):
-                            raise TaskError("contact_delivery_changed", "queued contact part no longer matches its draft")
-                        if current["state"] != "delivered":
+                    stopped_mid_burst = True
+                else:
+                    previous_at, previous_text = None, ""
+                    for sequence in range(len(parts)):
+                        probe = self._part_request(original.source_ref, original.context, data, sequence, opened_at)
+                        current = self.runtime.read_one("SELECT * FROM background_deliveries WHERE delivery_id = ?",
+                                                        (probe.delivery_id,))
+                        if current is not None:
+                            saved = DeliveryRequest.restore(current["request_json"])
+                            if (saved.sequence != sequence or saved.part_count != len(parts)
+                                    or saved.payload_hash != parts[sequence]["payload_hash"]):
+                                raise TaskError("contact_delivery_changed", "queued contact part no longer matches its draft")
+                            if current["state"] != "delivered":
+                                return False
+                            previous_at = datetime.fromisoformat(current["delivered_at"])
+                            previous_text = parts[sequence]["text"]
+                            continue
+                        if sequence == 0 or previous_at is None:
                             return False
-                        previous_at = datetime.fromisoformat(current["delivered_at"])
-                        previous_text = parts[sequence]["text"]
-                        continue
-                    if sequence == 0 or previous_at is None:
-                        return False
-                    gap = self._part_gap(data, parts[sequence]["text"] or previous_text, original.source_ref, sequence)
-                    due_at = max(self.tasks.now(), previous_at + timedelta(seconds=gap))
-                    if due_at >= deadline:
-                        return False
-                    request = self._part_request(original.source_ref, original.context, data, sequence, due_at)
-                    require(self.delivery.queue(request))
-                    return True
+                        gap = self._part_gap(data, parts[sequence]["text"] or previous_text, original.source_ref, sequence)
+                        due_at = max(self.tasks.now(), previous_at + timedelta(seconds=gap))
+                        if due_at >= deadline:
+                            stopped_mid_burst = True
+                            break
+                        request = self._part_request(original.source_ref, original.context, data, sequence, due_at)
+                        require(self.delivery.queue(request))
+                        return True
+            if stopped_mid_burst:
+                self._consume_morning_rest_backlog(
+                    original.context,
+                    data,
+                    contact_id=original.source_ref,
+                    delivery_id=delivery_id,
+                )
             return False
         except (TaskError, ValueError, KeyError, TypeError) as error:
             code = getattr(error, "code", type(error).__name__)
@@ -5253,14 +5324,13 @@ class ProactiveContacts:
             if data.get("decision") != "send":
                 return None
             is_private = original.context.scope.kind is ScopeKind.PRIVATE
-            morning_marker = (data.get("automatic_origin") or {}).get("morning_event")
-            if (is_private and isinstance(morning_marker, dict)
-                    and morning_marker.get("action") in ("role_morning", "wake_backlog")):
-                try:
-                    from companion_v2.role_work.life import rest_gate
-                    rest_gate.consume(self.runtime, original.context, now=self.tasks.now())
-                except Exception:
-                    pass
+            if original.sequence == original.part_count - 1:
+                self._consume_morning_rest_backlog(
+                    original.context,
+                    data,
+                    contact_id=contact_id,
+                    delivery_id=delivery_id,
+                )
             if data.get("memory_pushed_at"):
                 return ("already_pushed", contact_id)
             body = (row["body"] or "").strip()
@@ -5491,6 +5561,97 @@ class ProactiveContacts:
             return DeliveryContent(part_text, (), voice=voice, poke=poke)
         return part_text
 
+    def prefetch_history(self, requests, context, at):
+        """Batch-load contacts, operations, archived source provenance, and native dialogue for historical reads."""
+        from companion_v2.conversation.native_history import prefetch_references as prefetch_native_references
+        from companion_v2.sources.dependencies import active_validation_batch
+        from companion_v2.sources.repositories import SCOPE_COLUMNS
+        from companion_v2.storage.repositories import _operation_from_row
+
+        batch = active_validation_batch(self.runtime, at)
+        if batch is None or not batch.active or not requests:
+            return
+        in_chunk = 400
+        contacts_map = batch.extras.setdefault("proactive.contacts", {})
+        contacts_loaded = batch.extras.setdefault("proactive.contacts_loaded", set())
+        missing_contacts = tuple(dict.fromkeys(
+            req.source_ref for req in requests
+            if req.owner == GROUP and isinstance(req.source_ref, str) and req.source_ref not in contacts_loaded
+        ))
+        loaded_contacts = []
+        if missing_contacts:
+            for start in range(0, len(missing_contacts), in_chunk):
+                chunk = missing_contacts[start:start + in_chunk]
+                marks = ",".join("?" for _ in chunk)
+                for row in self.runtime.read_all(
+                    f"SELECT * FROM proactive_contacts WHERE contact_id IN ({marks})",
+                    chunk,
+                ):
+                    contacts_map[row["contact_id"]] = row
+                    loaded_contacts.append(row)
+            contacts_loaded.update(missing_contacts)
+
+        if not loaded_contacts:
+            return
+
+        ops_map = batch.extras.setdefault("proactive.operations", {})
+        ops_loaded = batch.extras.setdefault("proactive.operations_loaded", set())
+        missing_ops = tuple(dict.fromkeys(
+            row["operation_id"] for row in loaded_contacts
+            if row["operation_id"] and row["operation_id"] not in ops_loaded
+        ))
+        if missing_ops:
+            for start in range(0, len(missing_ops), in_chunk):
+                chunk = missing_ops[start:start + in_chunk]
+                marks = ",".join("?" for _ in chunk)
+                for op_row in self.runtime.read_all(
+                    f"SELECT * FROM operations WHERE operation_id IN ({marks})",
+                    chunk,
+                ):
+                    ops_map[op_row["operation_id"]] = _operation_from_row(op_row, replayed=False)
+            ops_loaded.update(missing_ops)
+
+        archived_rows = batch.extras.setdefault("sources.archived_rows", {})
+        archived_ids = batch.extras.setdefault("sources.archived_prefetched_ids", set())
+        contact_data_map = batch.extras.setdefault("proactive.contact_data", {})
+        missing_source_ids = []
+        native_obs_ids = []
+        for row in loaded_contacts:
+            try:
+                data = json.loads(row["record_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            contact_data_map[row["contact_id"]] = data
+            for raw_ref in data.get("sources") or ():
+                if isinstance(raw_ref, dict):
+                    sid = raw_ref.get("source_id")
+                    if isinstance(sid, str) and sid and sid not in archived_ids:
+                        missing_source_ids.append(sid)
+            last_reply = data.get("last_reply")
+            if isinstance(last_reply, dict) and last_reply.get("kind") == "native_reply":
+                oid = last_reply.get("observation_id")
+                if isinstance(oid, str) and oid:
+                    native_obs_ids.append(oid)
+            dialogue = data.get("dialogue_history")
+            if isinstance(dialogue, dict):
+                for ref in dialogue.get("references") or ():
+                    if isinstance(ref, dict) and ref.get("kind") in ("native_input", "native_reply"):
+                        oid = ref.get("observation_id")
+                        if isinstance(oid, str) and oid:
+                            native_obs_ids.append(oid)
+
+        if native_obs_ids or missing_source_ids:
+            prefetch_native_references(
+                self.runtime,
+                native_obs_ids,
+                context,
+                at,
+                historical=True,
+                extra_source_ids=missing_source_ids,
+            )
+
     def _draft(self, request, at, *, historical=False):
         def authorize(action):
             if historical and self.history is not None:
@@ -5499,11 +5660,38 @@ class ProactiveContacts:
                 require(self.tasks.authorize_context(request.context, action=action, observed_at=at))
 
         authorize(GROUP)
-        row = self.runtime.read_one("SELECT * FROM proactive_contacts WHERE contact_id = ?", (request.source_ref,))
+        batch = None
+        draft_cache = None
+        draft_key = None
+        if historical:
+            from companion_v2.sources.dependencies import active_validation_batch
+            batch = active_validation_batch(self.runtime, at)
+            if batch is not None and batch.active:
+                draft_cache = batch.extras.setdefault("proactive.validated_drafts", {})
+                draft_key = (request.source_ref, request.context.key)
+                cached_draft = draft_cache.get(draft_key)
+                if cached_draft is not None:
+                    row, data, voice, poke, parts = cached_draft
+                    if (request.owner != GROUP or request.logical_key != row["contact_id"]
+                            or row["origin_key"] != request.context.key):
+                        raise TaskError("contact_draft_unavailable", "delivery must retain its original contact draft and authority")
+                    if (request.part_count != len(parts) or request.sequence >= len(parts)
+                            or request.payload_hash != parts[request.sequence]["payload_hash"]):
+                        raise TaskError("contact_delivery_changed", "delivery must retain its original contact part")
+                    return row, data, voice, poke, parts
+        if (batch is not None and batch.active
+                and request.source_ref in batch.extras.get("proactive.contacts_loaded", ())):
+            row = batch.extras.get("proactive.contacts", {}).get(request.source_ref)
+        else:
+            row = self.runtime.read_one("SELECT * FROM proactive_contacts WHERE contact_id = ?", (request.source_ref,))
         if (row is None or request.owner != GROUP or request.logical_key != row["contact_id"]
                 or row["origin_key"] != request.context.key):
             raise TaskError("contact_draft_unavailable", "delivery must retain its original contact draft and authority")
-        data = json.loads(row["record_json"])
+        cached_data = (
+            batch.extras.get("proactive.contact_data", {}).get(row["contact_id"])
+            if (batch is not None and batch.active) else None
+        )
+        data = cached_data if cached_data is not None else json.loads(row["record_json"])
         try:
             # A damaged presentation plan is an unavailable draft, never a silent
             # downgrade to text: the recipient either gets the sealed plan or nothing.
@@ -5523,7 +5711,13 @@ class ProactiveContacts:
         if (request.part_count != len(parts) or request.sequence >= len(parts)
                 or request.payload_hash != parts[request.sequence]["payload_hash"]):
             raise TaskError("contact_delivery_changed", "delivery must retain its original contact part")
-        operation = require(self.operations.get(row["operation_id"]))
+        if (batch is not None and batch.active
+                and row["operation_id"] in batch.extras.get("proactive.operations_loaded", ())):
+            operation = batch.extras.get("proactive.operations", {}).get(row["operation_id"])
+            if operation is None:
+                raise TaskError("operation_not_found", "operation does not exist")
+        else:
+            operation = require(self.operations.get(row["operation_id"]))
         if operation.state is not OperationState.COMPLETED:
             raise TaskError("contact_draft_unavailable", "draft publication has no completed local receipt")
         provenance = data.get("news_provenance")
@@ -5565,6 +5759,8 @@ class ProactiveContacts:
             if self.history is None:
                 raise TaskError("delivery_history_unavailable", "contact requires its original conversation history")
             self.history.conversation.read(data["dialogue_history"], request.context, at, historical=historical)
+        if draft_cache is not None and draft_key is not None:
+            draft_cache[draft_key] = (row, data, voice, poke, parts)
         return row, data, voice, poke, parts
 
     @outcome
