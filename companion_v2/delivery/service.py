@@ -78,6 +78,7 @@ class DeliveryOwner:
     read: object
     history_read: object = None
     history_keys: Callable[[set[str]], set[str]] | None = None
+    history_prefetch: Callable | None = None
 
     def __post_init__(self):
         _opaque(self.name, field="delivery owner")
@@ -88,6 +89,8 @@ class DeliveryOwner:
             raise ValueError("historical text requires its original owner's read boundary")
         if self.history_keys is not None and not callable(self.history_keys):
             raise ValueError("historical keys require an owner lookup")
+        if self.history_prefetch is not None and not callable(self.history_prefetch):
+            raise ValueError("historical prefetch requires a callable owner hook")
 
     @property
     def kind(self):
@@ -308,14 +311,14 @@ class OutboundDelivery:
                         OperationState.UNKNOWN if state == "unknown" else OperationState.ACCEPTED)
                 if self.on_receipt is not None:
                     self.on_receipt(request, receipt)
-            if state == "delivered" and self.on_delivered is not None:
-                try:
-                    self.on_delivered(receipt.part_id)
-                except Exception as error:
-                    logger.warning(
-                        "V2 outbound post-delivery callback degraded delivery=%s error_type=%s",
-                        receipt.part_id, type(error).__name__,
-                    )
+        if state == "delivered" and self.on_delivered is not None:
+            try:
+                self.on_delivered(receipt.part_id)
+            except Exception as error:
+                logger.warning(
+                    "V2 outbound post-delivery callback degraded delivery=%s error_type=%s",
+                    receipt.part_id, type(error).__name__,
+                )
         return state
 
     @outcome

@@ -52,7 +52,7 @@ from logging import getLogger
 import threading
 from time import perf_counter
 
-from companion_v2.execution.models import encode_prompt
+from companion_v2.execution.models import encode_prompt, encode_prompt_ordered
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, PromptMaterial, PromptRequest,
     SealedForegroundContext)
 from companion_v2.conversation.scope_family import scope_family_keys
@@ -1239,7 +1239,8 @@ class ExpressionStyleService:
                 return None
             count, latest_sequence = self.samples.new_inputs(context, at,
                 after_sequence=progress["input_sequence"], window_hours=policy.window_hours,
-                member_ids=policy.selected_members)
+                member_ids=policy.selected_members,
+                top_level_text_only=policy.top_level_text_only)
             if count < policy.group_new_messages:
                 self._set_result(self._work_key(context), {"state": "waiting_for_new_messages", "new_messages": count,
                                             "required": policy.group_new_messages})
@@ -1248,7 +1249,8 @@ class ExpressionStyleService:
                                        sample_limit=policy.sample_limit, sample_chars=policy.sample_chars,
                                        source_kind=INPUT_SAMPLE_SOURCE,
                                        member_ids=policy.selected_members if context.scope.kind is ScopeKind.GROUP else None,
-                                       review_enabled=policy.sample_review_enabled)
+                                       review_enabled=policy.sample_review_enabled,
+                                       top_level_text_only=policy.top_level_text_only)
         minimum = policy.group_min_samples if context.scope.kind is ScopeKind.GROUP else policy.min_samples
         if len(samples.samples) < minimum:
             self._set_result(self._work_key(context), {"state": "waiting_for_sample_review" if policy.sample_review_enabled else "insufficient_samples",
@@ -1505,16 +1507,21 @@ class ExpressionStyleService:
         """
         context = job["context"]
         resolved_index = job.get("existing_pattern_index") if pattern_index is _UNSET else pattern_index
-        material = {"sample_window": job["sample_document"], "source_channel": context.scope.kind.value,
-                    "samples": job["catalogue"],
-                    "existing_rules": rules, "output_schema": learning.schema(limit)}
-        if resolved_index:
-            material["existing_pattern_index"] = resolved_index
+        # Static/slowly-changing prefix first; per-batch volatile samples at tail.
+        material = {
+            "source_channel": context.scope.kind.value,
+            "output_schema": learning.schema(limit),
+            "existing_rules": rules,
+            **({"existing_pattern_index": resolved_index} if resolved_index else {}),
+            "sample_window": job["sample_document"],
+            "samples": job["catalogue"],
+        }
         request = PromptRequest(BackgroundPromptTrigger(job["request_key"], context.actor.principal,
             context.scope, job["at"]), job["instruction"], SealedForegroundContext(
-                (PromptMaterial(OWNER, "role_expression_samples", encode_prompt(material)),), (), ()),
+                (PromptMaterial(OWNER, "role_expression_samples", encode_prompt_ordered(material)),), (), ()),
             learning_instruction(job["policy"].learning_mode, limit),
-            context.role_binding, output_format="role_expression_learning")
+            context.role_binding, output_format="role_expression_learning",
+            response_format="json_object")
         from companion_v2.role_work.background_prefix import PrefixChannel, apply_background_zone_prefix
         return apply_background_zone_prefix(
             request,
@@ -1875,6 +1882,28 @@ class ExpressionStyleService:
                                           AND decided_at <= ? AND confidence >= ?""",
                                         (stamp(now_commit), digest([job["request_key"], matched_prior["signal_id"]]),
                                          matched_prior["signal_id"], release_before, policy.auto_adopt_min_confidence))
+                                elif (
+                                    new_support
+                                    and matched_prior["state"] == "pending"
+                                    and matched_prior["decided_by"] is None
+                                ):
+                                    from .clean_source import (
+                                        AUTO_TRIAL_DECIDED_BY,
+                                        is_low_risk_light_habit_for_auto_trial,
+                                    )
+                                    trial_min_conf = max(0.82, float(policy.auto_adopt_min_confidence) - 0.03)
+                                    if is_low_risk_light_habit_for_auto_trial(item, min_confidence=trial_min_conf):
+                                        connection.execute(
+                                            """UPDATE expression_style_signals
+                                            SET state = 'adopted', decided_by = ?, decided_at = ?, decision_key = ?
+                                            WHERE signal_id = ? AND state = 'pending' AND decided_by IS NULL""",
+                                            (
+                                                AUTO_TRIAL_DECIDED_BY,
+                                                stamp(now_commit),
+                                                digest([AUTO_TRIAL_DECIDED_BY, job["request_key"], matched_prior["signal_id"]]),
+                                                matched_prior["signal_id"],
+                                            ),
+                                        )
                                 counters["support"] += 1
                             counters["form"] += 1
                             continue
