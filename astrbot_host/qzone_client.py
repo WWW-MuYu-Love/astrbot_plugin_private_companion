@@ -864,7 +864,11 @@ class QzoneHttpClient:
             return
         label = _ACTION_LABEL.sub("", str(action))[:40] or "request"
         details = "".join(f" {name}={value}" for name, value in flags.items())
-        self._logger.info("V2 qzone %s: status=%s%s", label, status, details)
+        # 5 分钟健康检查的 ok 每轮两条会刷屏，降到 DEBUG；失败仍 INFO 可见。
+        if status == "ok" and label in ("credential.acquire", "credential.validate"):
+            self._logger.debug("V2 qzone %s: status=%s%s", label, status, details)
+        else:
+            self._logger.info("V2 qzone %s: status=%s%s", label, status, details)
 
 
 __all__ = [
