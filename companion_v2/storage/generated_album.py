@@ -47,14 +47,11 @@ def copy_retention_policy(*, enabled=False, max_age_days=0, max_images=0):
 
 
 def read_copy_retention(runtime, owner):
-    row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key=?",
-                           (ALBUM_RETENTION_KEY_PREFIX + owner,))
-    if row is None:
-        return copy_retention_policy()
-    try:
-        return copy_retention_policy(**json.loads(row["value"]))
-    except (TypeError, ValueError):
-        return copy_retention_policy()
+    """Project the shared per-role policy onto the original three public fields."""
+    from .album_retention import read_album_retention_policy
+
+    policy = read_album_retention_policy(runtime, owner)
+    return {"enabled": policy.enabled, "max_age_days": policy.max_age_days, "max_images": policy.max_images}
 
 
 def expired_copy_ids(entries, policy, *, at):
@@ -229,12 +226,20 @@ def _existing_album_files(album_dir: Path) -> tuple[set[str], dict[int, list[Pat
     return short_ids, paths_by_size
 
 
+def stream_sha256(stream) -> str:
+    """Bound memory to a single chunk, including on Python 3.10."""
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(256 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
 def _existing_content_hashes(paths: list[Path]) -> set[str]:
     hashes = set()
     for path in paths:
         try:
             with path.open("rb") as stream:
-                hashes.add(hashlib.file_digest(stream, "sha256").hexdigest())
+                hashes.add(stream_sha256(stream))
         except OSError:
             continue
     return hashes
@@ -275,11 +280,17 @@ def sync_generated_album_folder(
     *,
     role_id: str | None = None,
     owner: str | None = None,
+    runtime=None,
 ) -> dict:
     """Incrementally materialize missing generated album entries for one role."""
     resolved_target = prepare_album_folder(data_root, role_id, owner=owner)
 
     with _ALBUM_SYNC_LOCK:
+        from .album_files import copy_records, file_proof, save_copy_record
+
+        tracked = bool(owner and role_id and runtime is not None)
+        records = copy_records(runtime, owner) if tracked else {}
+        created = []
         existing, paths_by_size = _existing_album_files(resolved_target)
         content_hashes: dict[int, set[str]] = {}
         synced_count = 0
@@ -297,6 +308,9 @@ def sync_generated_album_folder(
             if size not in content_hashes:
                 content_hashes[size] = _existing_content_hashes(paths_by_size.get(size, []))
             digest = hashlib.sha256(content).hexdigest()
+            prior = records.get(image_id)
+            if (prior and prior.get("state") == "retired" and prior["proof"]["digest"] == digest):
+                continue
             if digest in content_hashes[size]:
                 continue
             descriptor = getattr(entry, "descriptor", None)
@@ -306,7 +320,16 @@ def sync_generated_album_folder(
             if materialize_album_image(resolved_target, filename=filename, content=content):
                 synced_count += 1
                 content_hashes[size].add(digest)
+                if tracked:
+                    proof = file_proof(resolved_target, filename, digest, size=size)
+                    if proof is not None:
+                        created.append({"image_id": image_id, "state": "active", "proof": proof,
+                                        "created_at": entry.created_at})
             existing.add(short_id)
+        if created:
+            with runtime.transaction() as db:
+                for record in created:
+                    save_copy_record(db, owner, record)
 
     return {
         "path": str(resolved_target),
@@ -346,7 +369,7 @@ def _unchanged_copy(path: Path, size: int, digest: str) -> tuple[int, ...] | Non
         with os.fdopen(os.open(target, flags), "rb") as stream:
             if _copy_identity(os.fstat(stream.fileno())) != identity:
                 return None
-            if hashlib.sha256(stream.read(size + 1)).hexdigest() != digest:
+            if stream_sha256(stream) != digest:
                 return None
             if _copy_identity(os.fstat(stream.fileno())) != identity:
                 return None
