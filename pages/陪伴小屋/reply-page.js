@@ -120,7 +120,10 @@ window.CompanionReplyPage = (() => {
       t2i_segmentation_mode: "分段回复文本转图模式",
       image_position: "图片位置", prompt: "模型分段提示词", split_words: "分段标记词",
       match_width_variants: "兼容全角与半角标点", rule_regex: "分段正则表达式",
+      strip_trailing_bubble_comma: "气泡断句自动去尾逗号",
       prompt_style_mode: "提示词风格",
+      prompt_minimal_persona_mode: "精简插件提示词",
+      first_person_thinking_monologue_enabled: "思考过程第一人称内心独白引导",
       reply_length_preference: "回复篇幅倾向",
       strip_action_brackets_enabled: "清理括号动作描写",
       attention_drift_level: "话题联想幅度",
@@ -147,6 +150,7 @@ window.CompanionReplyPage = (() => {
       group_tool_profile: "群聊工具档位",
       private_tool_profile: "私聊工具档位",
       private_tool_groups: "私聊启用的工具组",
+      web_search_max_per_turn: "单轮搜网次数上限",
       group_wakeup_direct_words: "直呼词", group_wakeup_context_words: "上下文关联词",
       group_wakeup_interest_keywords: "兴趣关键词",
       group_wakeup_question_enabled: "识别问题与求助",
@@ -238,6 +242,7 @@ window.CompanionReplyPage = (() => {
       video_understanding_wait_seconds: "等待转述时间（秒）",
       video_understanding_target_mb: "压缩目标上限（MB）",
       video_understanding_max_duration_seconds: "最大允许时长（秒）",
+      video_max_selected_frames: "视频抽帧上限（帧）",
       video_understanding_oversize_action: "超限处理策略",
       video_understanding_quoted_enabled: "处理引用消息中的视频",
       video_understanding_qa_enabled: "结合本轮提问回答视频内容",
@@ -298,8 +303,8 @@ window.CompanionReplyPage = (() => {
       threshold: "规则分段只处理总字数不超过此值的回复；模型明确标出的边界仍会保留。规则补充分段始终开启。",
       min_segment_chars: "规则拆出的短片段会并入相邻消息；“嗯”“哈哈”等短回应也会合并。",
       max_segments: "限制单次回复拆成几条消息，超出时合并相邻消息并保留全文。想调整回复长短，请使用「回复篇幅倾向」。",
-      part_gap_mode: "固定间隔沿用当前数值；随机间隔在范围内稳定抽取；按长度调节会让较长段落多停留一会儿。",
-      part_gap_ms: "固定模式下每条分段之间等待的时间；0 表示不等待。",
+      part_gap_mode: "固定间隔沿用当前数值（设为 0 毫秒即按模型输出速度零停顿直发）；随机间隔在范围内稳定抽取；按长度调节会让较长段落多停留一会儿。",
+      part_gap_ms: "固定模式下每条分段气泡之间等待的时间；设为 0 表示零间隔，直接按模型输出速度发气泡。",
       part_gap_min_ms: "随机模式的最短等待时间。",
       part_gap_max_ms: "随机模式的最长等待时间。",
       part_gap_log_base: "按长度调节的曲线基数；数值越接近 1，长段与短段的间隔差异越明显。",
@@ -309,8 +314,11 @@ window.CompanionReplyPage = (() => {
       split_words: "输入标点或其他分隔词，回车添加；换行和空格可从常用分段词直接添加。默认不按英文句点 . 和全角右括号 ）分段；e.g. / U.S. / example.com 这类点号连写也会保持完整。",
       match_width_variants: "词列表模式下，把常见全角、半角标点视为同一分段标记。",
       rule_regex: "分段方式选择“正则表达式”时使用；支持服务端正则语法，最多 512 字。",
+      strip_trailing_bubble_comma: "默认开启。拆成多条 QQ 气泡时自动剥离口语气泡末尾孤零零的逗号、顿号或分号（保留问号、感叹号、波浪号与省略号），自动保护代码块、网址、数字列表与未闭合引号，并内置字符零篡改校验，更像真人打字。",
       style_prompt: "补充此对象的日常表达偏好；留空时不增加额外风格要求。",
       prompt_style_mode: "自由不追加通用风格提示；引导给出简短方向；约束使用详细风格提示。当前人格、你填写的表达偏好、任务格式和事实权限边界不受此项削弱。默认自由。",
+      prompt_minimal_persona_mode: "默认开启。精简通用表达规则，合并重复的语音提示，保留角色人设、示例对话和自定义提示词。",
+      first_person_thinking_monologue_enabled: "默认开启。加在陪伴插件静态提示词层、绝不修改你在控制台写的角色人设与示例对话，引导模型在内部思考时以角色本人的第一人称心流感受对话而非第三人称审题列清单，且支持一键关闭、缓存前缀恒定不抖动。",
       reply_length_preference: "给日常回复提供简短、适中或展开的篇幅指引。选「自定义」时可在表达风格提示词里补充要求。",
       strip_action_brackets_enabled: "发送前清理明显的括号或星号动作描写，保留颜文字和普通标注。",
       attention_drift_level: "决定闲聊中允许的话题联想与思维跳跃幅度（关闭 / 轻微联想 / 活泼吐槽 / 跳跃漫游）。",
@@ -399,6 +407,7 @@ window.CompanionReplyPage = (() => {
       group_tool_profile: "完整保留可用工具；常用只挂群聊常用能力；精简会移除其他插件提供的工具，包括外部记忆与搜索。选择精简可减少工具开销，也会减少模型可调用的能力。",
       private_tool_profile: "控制私聊中挂载的陪伴工具范围（跟随角色默认，支持单窗口覆盖），始终保留你在 AstrBot 人格卡中配置的其他插件工具。完整保留全部可用陪伴工具；精简仅保留待办、日程、记忆与日常互动；按组自选可自由勾选功能组；关闭陪伴工具将不注入本插件工具。工具清单整轮固定，不影响前缀缓存。",
       private_tool_groups: "仅在「按组自选」时生效，勾选本角色私聊需要保留的陪伴工具功能组；当记忆、日程或记录任一组开启时自动附带本轮证据句柄。",
+      web_search_max_per_turn: "限制模型在单轮对话里最多主动调用几次网页搜索（1–8，默认 2）；调高适合复杂查证，也会增加单轮耗时。",
       group_wakeup_semantic_review_enabled: "使用已配置的 Laya 复核接近阈值的问句和未抽中的兴趣候选。等待最多 1.5 秒，失败时沿用原规则。",
       group_wakeup_question_threshold: "答疑开启时，问题与求助候选评分需达到此值才进入决策。其他成员正在交流、已有回答及近期已接话会降权；达到阈值仍可旁听。范围 0–100。",
       group_wakeup_cold_group_enabled: "开启后，群聊长时间安静时可把重新开场作为判断材料。",
@@ -478,6 +487,7 @@ window.CompanionReplyPage = (() => {
       video_understanding_wait_seconds: "等待视频理解模型的最长时间；超时后自动切换备用路由或 4 帧抽帧。",
       video_understanding_target_mb: "范围 1–18 MB；超过该体积的视频会经本地 FFmpeg 压缩后再发送（未安装 FFmpeg 时仅小视频可直传或抽帧）。",
       video_understanding_max_duration_seconds: "范围 10–1800 秒；超出此时长的视频会按下方超限策略处理。",
+      video_max_selected_frames: "本地抽帧分析视频时最多均匀抽取的关键帧数量（1–8，默认 4）；调高能看到更多画面变化，但会增加视觉 Token 消耗。",
       video_understanding_oversize_action: "超出体积或时长上限时的处理：自动压缩整段、截断到最大时长后压缩，或直接拒收并给出明确原因。",
       video_understanding_quoted_enabled: "开启后支持下载并理解引用消息里的原视频与 .mp4 文件附件（.ts 源码文件始终排除）。",
       video_understanding_qa_enabled: "开启后若用户发视频时附带提问文本，会优先围绕该提问观察视频细节并回答。",
@@ -497,11 +507,13 @@ window.CompanionReplyPage = (() => {
     sections: [
       {id: "segment", title: "分段回复", help: "",
        fields: ["enabled", "streaming", "streaming_mode", "max_segments", "llm_controlled", "rule_mode", "split_words",
-                "match_width_variants", "rule_regex", "threshold", "min_segment_chars", "prompt",
+                "match_width_variants", "rule_regex", "strip_trailing_bubble_comma",
+                "threshold", "min_segment_chars", "prompt",
                 "part_gap_mode", "part_gap_ms", "part_gap_min_ms", "part_gap_max_ms", "part_gap_log_base",
                 "t2i_segmentation_mode"]},
       {id: "style", title: "说话方式与表达形式", help: "",
-       fields: ["reply_length_preference", "prompt_style_mode", "style_prompt",
+       fields: ["reply_length_preference", "prompt_style_mode", "prompt_minimal_persona_mode",
+                "first_person_thinking_monologue_enabled", "style_prompt",
                 "strip_action_brackets_enabled", "attention_drift_level", "attention_anchor_policy",
                 "group_attention_drift_level", "group_attention_anchor_policy",
                 "enable_humanized_expression", "humanized_expression_prompt",
@@ -512,6 +524,7 @@ window.CompanionReplyPage = (() => {
                 "content_replacements"]},
       {id: "wakeup_direct", title: "明确参与信号", help: "控制群聊回应总闸、工具档位以及直呼词与提问识别门槛。",
        fields: ["group_wakeup_enabled", "group_tool_profile", "private_tool_profile", "private_tool_groups",
+                "web_search_max_per_turn",
                 "group_wakeup_direct_words", "group_wakeup_context_words",
                 "group_wakeup_question_enabled", "group_wakeup_question_threshold", "group_wakeup_semantic_review_enabled"]},
       {id: "wakeup_interest", title: "兴趣与概率参与", help: "配置兴趣关键词抽取与本轮图片相关性权重，未点名时按概率进入判断。",
@@ -576,7 +589,7 @@ window.CompanionReplyPage = (() => {
                 "private_image_provider_failure_cooldown_seconds"]},
       {id: "video_narration", title: "视频理解", help: "配置视频压缩上限、时长限制、超限处置策略、引用视频与问答增强。",
        fields: ["video_understanding_enabled", "video_understanding_target_mb",
-                "video_understanding_max_duration_seconds", "video_understanding_oversize_action",
+                "video_understanding_max_duration_seconds", "video_max_selected_frames", "video_understanding_oversize_action",
                 "video_understanding_quoted_enabled", "video_understanding_qa_enabled",
                 "video_understanding_max_chars", "video_understanding_wait_seconds",
                 "video_self_recognition_hint", "video_understanding_prompt"]},
@@ -716,7 +729,12 @@ window.CompanionReplyPage = (() => {
       framework_guard_replacement: 2, model_failure_notice: 2},
     searchAliases: {
       reply_length_preference: ["回复长短", "说话太长", "简短回复", "小作文", "篇幅控制"],
+      part_gap_mode: ["按模型输出速度", "零间隔", "气泡速度", "打字停顿", "气泡间隔", "分段间隔方式", "part_gap_mode"],
+      part_gap_ms: ["按模型输出速度", "零间隔", "气泡速度", "0毫秒", "0ms", "固定段间隔", "part_gap_ms"],
+      prompt_minimal_persona_mode: ["插件规则极简去客服味模式", "去客服味", "100%保留原角色人设", "保留原角色人设", "极简活人提示词瘦身", "极简活人", "去法典", "去客服腔", "去AI味", "提示词瘦身", "拟人瘦身", "prompt_minimal_persona_mode"],
+      first_person_thinking_monologue_enabled: ["思考过程第一人称内心独白引导", "第一人称思考", "内心独白", "思考过程", "第一人称心流", "思维链拟人", "去审题感", "first_person_thinking_monologue_enabled"],
       max_segments: ["气泡条数", "拆成几条", "分条上限", "最多消息数"],
+      strip_trailing_bubble_comma: ["去尾逗号", "气泡逗号", "断句逗号", "尾逗号", "strip_trailing_bubble_comma"],
       strip_action_brackets_enabled: ["去括号", "去掉星号动作", "清理动作旁白"],
       attention_drift_level: ["注意力漂移", "话题联想", "灵动接话", "接梗吐槽", "跳跃漫游", "scattered", "attention_drift"],
       attention_anchor_policy: ["话题锚定", "回扣策略", "注意力锚定", "紧扣原题", "自然回扣", "自由展开", "attention_anchor_policy"],
@@ -1968,7 +1986,9 @@ window.CompanionReplyPage = (() => {
     if (settings.part_gap_mode === "log") {
       return `按文本长度调节 · 基数 ${Number(settings.part_gap_log_base || 2.1)}`;
     }
-    return `固定 ${Number(settings.part_gap_ms || 0) / 1000} 秒`;
+    const ms = Number(settings.part_gap_ms || 0);
+    if (ms === 0) return "按模型输出速度直发（0 毫秒零人为停顿）";
+    return `固定 ${ms / 1000} 秒`;
   }
 
   function splitPathLabel(settings) {

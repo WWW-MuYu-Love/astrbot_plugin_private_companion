@@ -83,6 +83,10 @@ window.CompanionProduct = (() => {
     integration_extension_unavailable:"V2 内置拓展暂不可用，请重新读取家具状态。",
     integration_lifecycle_request_invalid:"拓展操作无效，请刷新后重试。",
     host_not_running:"角色还没开始接收消息，请先点「开始连接」。",
+    host_account_offline:"当前绑定的 Bot 账号离线。请在 AstrBot 中检查对应账号的登录和适配器连接，恢复后重试。",
+    host_platform_unavailable:"当前绑定的平台实例不可用。请在 AstrBot 中启用对应适配器，并在「账号与会话」核对平台和账号。",
+    host_context_unavailable:"私聊会话尚未就绪。请确认 Bot 在线，用已绑定的管理员账号发送一条私聊消息后重试。",
+    host_poke_settings_invalid:"戳一戳设置有误。请更新并重载陪伴插件，核对回复短句、概率和连戳间隔后重新确认窗口。",
     staging_preview_disabled:"当前运行实例只保留正式投递确认，没有可查看的草稿。",
     staging_draft_unavailable:"那一条回复已经失效，请再发一条消息。",
     staging_profile_conflict:"固定运行实例的绑定发生变化。请检查账号、私聊对象或人格；模型参数变化不会阻止连接。",
@@ -1496,11 +1500,109 @@ window.CompanionProduct = (() => {
       unavailableCode:name=>failureCodes[name]||""});
   }
   function stateAge() {
-    return window.CompanionHomeSidebar.stateAge?.({state:data.state,now:Date.now()}) || "";
+    return window.CompanionHomeSidebar.stateAge?.({state:data.state,life:data.life,now:Date.now()}) || "";
+  }
+  let schedulePlanPending = false;
+  let schedulePlanScope = "";
+  let schedulePlanFeedback = "";
+  let schedulePlanPollTimer = null;
+  let schedulePlanFeedbackTimer = null;
+  let schedulePlanPollAttempts = 0;
+  function clearSchedulePlanTimers() {
+    clearTimeout(schedulePlanPollTimer); schedulePlanPollTimer = null;
+    clearTimeout(schedulePlanFeedbackTimer); schedulePlanFeedbackTimer = null;
+    schedulePlanPollAttempts = 0;
+  }
+  function schedulePlanStatus() {
+    const active = schedulePlanScope && schedulePlanScope === scopeKey();
+    return {
+      busy: Boolean(active && schedulePlanPending),
+      feedback: active ? schedulePlanFeedback : "",
+    };
+  }
+  function schedulePlanFollowupPoll(ticket, scope) {
+    clearTimeout(schedulePlanPollTimer);
+    if (schedulePlanPollAttempts >= 10) return;
+    schedulePlanPollAttempts += 1;
+    schedulePlanPollTimer = setTimeout(async () => {
+      schedulePlanPollTimer = null;
+      if (ticket !== generation || scopeKey() !== scope) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        schedulePlanFollowupPoll(ticket, scope);
+        return;
+      }
+      await loadSummary(ticket, {force:true});
+      if (ticket !== generation || scopeKey() !== scope) return;
+      if (data.state?.planning?.running) {
+        schedulePlanFollowupPoll(ticket, scope);
+      } else {
+        schedulePlanFeedback = "";
+        changed({kind:"state-refresh"});
+      }
+    }, 3000);
+    schedulePlanPollTimer?.unref?.();
+  }
+  async function regenerateSchedule({mode = "daily", refresh = true} = {}) {
+    const currentRole = role();
+    if (!bridgeReady || !catalog || !currentRole?.state_api) {
+      return {ok:false, message:"当前角色尚未绑定日程工作区，请先核对账号与人格映射。"};
+    }
+    const scope = scopeKey();
+    if (schedulePlanPending && schedulePlanScope === scope) {
+      return {ok:false, busy:true, message:"正在重新规划日程…"};
+    }
+    const ticket = generation;
+    clearSchedulePlanTimers();
+    schedulePlanPending = true;
+    schedulePlanScope = scope;
+    schedulePlanFeedback = "正在重新规划…";
+    changed({kind:"state-refresh"});
+    const opKey = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID() : `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      const result = await api("POST", relative(currentRole.state_api) + "/command", {
+        action: "calendar.plan",
+        mode,
+        refresh: Boolean(refresh),
+        operation_key: opKey,
+      });
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      await loadSummary(ticket, {force:true});
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      const stillRunning = Boolean(data.state?.planning?.running || result?.running || result?.queued || result?.state === "queued");
+      schedulePlanFeedback = stillRunning ? "已提交重新规划，生成完成后将自动刷新…" : "日程已重新生成。";
+      if (stillRunning) {
+        schedulePlanFollowupPoll(ticket, scope);
+      } else {
+        schedulePlanFeedbackTimer = setTimeout(() => {
+          schedulePlanFeedbackTimer = null;
+          if (ticket === generation && schedulePlanScope === scope && !schedulePlanPending) {
+            schedulePlanFeedback = "";
+            changed({kind:"state-refresh"});
+          }
+        }, 4500);
+        schedulePlanFeedbackTimer?.unref?.();
+      }
+      return {ok:true, result, message:schedulePlanFeedback};
+    } catch (error) {
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      const code = error?.code || "";
+      const message = (code === "state_command_invalid" || code === "not_found")
+        ? "当前后端暂未开放一键重生成，可在私聊发送「重新生成日程」。"
+        : (errors[code] || "未能发起重新规划，请稍后重试或发送「重新生成日程」。");
+      schedulePlanFeedback = message;
+      return {ok:false, code, message};
+    } finally {
+      if (schedulePlanScope === scope) schedulePlanPending = false;
+      if (ticket === generation) changed({kind:"state-refresh"});
+    }
   }
   function scheduleCard() {
+    const planState = schedulePlanStatus();
     return window.CompanionHomeSidebar.renderSchedule({state:data.state,life:data.life,loading,unavailable,
-      unavailableCode:name=>failureCodes[name]||""});
+      unavailableCode:name=>failureCodes[name]||"",
+      planningRegenerating:planState.busy,
+      planningFeedback:planState.feedback});
   }
   function capabilityCard() {
     const summary = manifest?.summary;
@@ -1763,8 +1865,10 @@ window.CompanionProduct = (() => {
       return "工作区资源已返回，但内容不完整。请刷新插件页；若仍失败，请重新构建并加载插件包。已有数据不受影响。";
     return "工作区资源无法读取，请刷新插件页后重试；已有数据不受影响。";
   }
-  async function refreshWorkspaceAssetUrl(source) {
-    const assetUrl=new URL(source,window.location.href);
+  const cottageViewRoot = `/api/v1/plugins/${HOST}/views/${encodeURIComponent("陪伴小屋")}/_t/`;
+  const cottagePageRoot = `/api/plugin/page/content/${HOST}/${encodeURIComponent("陪伴小屋")}/`;
+
+  async function refreshPageAssetUrl(assetUrl) {
     const bridge=bridgeOf();
     if(!bridge?.apiGet) {
       const error=new Error("workspace page bridge unavailable");
@@ -1773,12 +1877,12 @@ window.CompanionProduct = (() => {
     }
     let entry;
     try {
-      entry=await bridge.apiGet("page/workspace-entry",{});
+      entry=unwrap(await bounded(bridge.apiGet("page/workspace-entry",{}),8000));
     } catch(cause) {
       const code=cause?.code||cause?.message;
       const error=new Error("workspace entry request failed");
       error.workspaceCode=code==="dashboard_identity_required"?"entry_auth"
-        :code==="Network Error"||code==="Failed to fetch"?"entry_network":"entry_request";
+        :code==="Network Error"||code==="Failed to fetch"||code==="bridge_timeout"?"entry_network":"entry_request";
       throw error;
     }
     const contentPath=entry?.content_path;
@@ -1787,16 +1891,42 @@ window.CompanionProduct = (() => {
       error.workspaceCode="entry_invalid";
       throw error;
     }
-    const entryUrlWithToken=new URL(contentPath,window.location.href);
-    const token=entryUrlWithToken.searchParams.get("asset_token");
-    if(entryUrlWithToken.origin!==assetUrl.origin||!token
-        ||!entryUrlWithToken.pathname.startsWith(`/api/plugin/page/content/${HOST}/`)) {
+    const entryUrl=new URL(contentPath,window.location.href);
+    const token=entryUrl.searchParams.get("asset_token");
+    const viewEntry=entryUrl.pathname===cottageViewRoot+encodeURIComponent(token)+"/";
+    if(entryUrl.origin!==assetUrl.origin||!token||(!viewEntry&&entryUrl.pathname!==cottagePageRoot)) {
       const error=new Error("workspace entry configuration is invalid");
       error.workspaceCode="entry_invalid";
       throw error;
     }
-    assetUrl.searchParams.set("asset_token",token);
+    // 4.29+ resolves relative scripts under the view's path. Refresh the base
+    // directory and keep the asset's own version query, including on upgrades.
+    if(viewEntry) {
+      const relative=assetUrl.pathname.match(/\/(workspace-bundles|assets)\/[^/]+$/);
+      if(!relative)throw Object.assign(new Error("invalid page asset"),{workspaceCode:"entry_invalid"});
+      assetUrl.pathname=entryUrl.pathname+relative[0].slice(1);
+      assetUrl.searchParams.delete("asset_token");
+    } else {
+      assetUrl.searchParams.set("asset_token",token);
+    }
     return assetUrl.href;
+  }
+  async function loadPageAsset(source,load) {
+    try { return await load(source); }
+    catch(error) {
+      const page=new URL(window.location.href);
+      const asset=new URL(source,page);
+      if(asset.origin!==page.origin||(!asset.pathname.startsWith(cottageViewRoot)&&!asset.searchParams.has("asset_token"))) {
+        if(error.workspaceCode==="bundle_request_failed")error.workspaceCode="bundle_missing_token";
+        throw error;
+      }
+      const refreshed=await refreshPageAssetUrl(asset);
+      try { return await load(refreshed); }
+      catch(retryError) {
+        retryError.workspaceAfterRefresh=true;
+        throw retryError;
+      }
+    }
   }
   function loadWorkspaceBundle(name) {
     const existing=window.CompanionWorkspaceBundle?.[name];
@@ -1805,21 +1935,7 @@ window.CompanionProduct = (() => {
     const template=document.querySelector(`template[data-workspace-bundle="${name}"]`);
     const source=template?.content?.querySelector("script")?.src;
     if(!source)return Promise.reject(new Error("工作区资源地址未发布"));
-    const pending=(async()=>{
-      try { return await requestWorkspaceBundle(name,source); }
-      catch(error) {
-        if(!new URL(source,window.location.href).searchParams.has("asset_token")) {
-          if(error.workspaceCode==="bundle_request_failed")error.workspaceCode="bundle_missing_token";
-          throw error;
-        }
-        const refreshedSource=await refreshWorkspaceAssetUrl(source);
-        try { return await requestWorkspaceBundle(name,refreshedSource); }
-        catch(retryError) {
-          retryError.workspaceAfterRefresh=true;
-          throw retryError;
-        }
-      }
-    })().catch(error=>{
+    const pending=loadPageAsset(source,url=>requestWorkspaceBundle(name,url)).catch(error=>{
       workspaceBundleLoads.delete(name);
       throw error;
     });
@@ -2515,8 +2631,8 @@ window.CompanionProduct = (() => {
        展示多 Bot / 多角色拓扑，再用 targets 给可接收迁移的角色补上真实路由。 */
     accounts:()=>catalog?.accounts||[], personas:()=>catalog?.personas||[],
     targetLabel,subjectLabel,platformLabel,accountLabel,roleLabel,scopeLabel,actorLabel,executorLabel,
-    get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,capabilityCard,growthCard,memoryCard,
-    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
+    get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
+    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,loadPageAsset,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
     extension:id=>manifest?.extensions?.find(p=>p.capability_id===id),
     provider:id=>manifest?.providers?.find(p=>p.capability_id===id),
     capability:id=>manifest?.extensions?.find(p=>p.capability_id===id)||manifest?.providers?.find(p=>p.capability_id===id),
