@@ -104,6 +104,7 @@ SYSTEM_PROMPT_ALIASES = {
     "voice_drama": ("Drama 3", "表演指令", "方括号语气"),
     "voice_s3_pro": ("Fish Audio S3 Pro", "局部语气标签"),
     "reply_style": ("去 AI 味", "去AI味", "聊天风格", "防重复"),
+    "first_person_thinking_monologue": ("第一人称思考", "内心独白", "第一人称心流", "思考过程", "去审题感"),
     "reply_time_style": ("隔夜接话", "问候时间"),
     "contact_night_greeting": ("晚安问候", "晚安提示词"),
     "proactive_judge": ("发前复核", "人格自检"),
@@ -218,9 +219,15 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
         "思考模型输出上限", "后台思考输出上限", "输出上限覆盖", "思考截断", "空回复",
         "thinking_output_cap", "background_thinking_max_output_tokens", "max_output_tokens",
     ),
+    "model.thinking_empty_reply_continuation_enabled": (
+        "推理模型纯思考空回复原地自愈", "纯思考空回复", "思考空回复", "纯思考自愈", "原地续写",
+        "reasoning_content", "DeepSeek-R1", "Gemini Thinking", "Claude Thinking",
+        "thinking_empty_reply_continuation_enabled",
+    ),
     "model.background_streaming_policy": (
-        "后台流式", "后台任务流式", "关闭流式", "后台流式传输", "后台任务流式传输策略",
+        "后台流式", "后台任务流式", "关闭流式", "后台非流式", "后台流式传输", "后台任务流式传输策略",
         "streaming_policy", "background_streaming_policy", "流式保活", "非流式",
+        "后台缓存", "KV缓存", "结构化非流式",
     ),
     "runtime.group_talk_value": (
         "群聊自然活跃度", "看群活跃度", "群聊话痨度", "自然看群", "talk_value",
@@ -265,9 +272,61 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     "runtime.post_reply_sticker_probability": (
         "回复后表情概率", "顺手配表情触发概率", "post_reply_sticker_probability",
     ),
+    "runtime.post_reply_sticker_placement_mode": (
+        "回复后表情插入位置", "表情混排", "自然混排", "natural_mixed", "after_text",
+        "post_reply_sticker_placement_mode",
+    ),
+    "runtime.post_reply_sticker_context_borrow_enabled": (
+        "顺手偷图", "表情包上下文借用", "借用群聊表情包", "偷图",
+        "post_reply_sticker_context_borrow_enabled",
+    ),
+    "trim_historical_reasoning": (
+        "思考裁剪", "裁剪历史思考", "历史未签名思考裁剪", "省Token思考裁剪", "trim_historical_reasoning",
+    ),
+    "segmentation.strip_trailing_bubble_comma": (
+        "气泡去尾逗号", "去尾逗号", "气泡断句去逗号", "strip_trailing_bubble_comma",
+    ),
+    "poke.super_poke_trigger_mode": (
+        "五连戳语义触发", "五连戳触发方式", "彩蛋触发模式", "laya_semantic", "super_poke_trigger_mode",
+    ),
+    "poke.tool_max_times": (
+        "主动连戳上限", "主动戳一戳次数上限", "主动连戳", "tool_max_times",
+    ),
+    "poke.tool_rate_limit_per_min": (
+        "主动戳一戳限频", "主动连戳频率上限", "tool_rate_limit_per_min",
+    ),
+    "poke.poke_pacing_min_ms": (
+        "连戳最小节拍", "戳一戳节拍间隔", "poke_pacing_min_ms",
+    ),
+    "poke.poke_pacing_max_ms": (
+        "连戳最大节拍", "戳一戳节拍间隔", "poke_pacing_max_ms",
+    ),
     "runtime.group_tool_discovery_enabled": (
         "按需加载工具", "延迟工具发现", "延迟工具检索", "群聊延迟工具", "KV 缓存安全工具",
         "companion_tool_search", "group_tool_discovery_enabled",
+    ),
+    "runtime.pre_first_token_steering_enabled": (
+        "首字发出前实时补话打断", "实时打断", "思考中补话", "steering", "中途改口",
+        "首字前打断", "补话合并", "pre_first_token_steering_enabled",
+        "conversation.runtime.pre_first_token_steering_enabled",
+    ),
+    "runtime.async_subagent_research_enabled": (
+        "重检索异步后台协查", "后台查资料", "异步子代理", "subagent", "群聊卡顿", "不堵队列", "后台协查",
+        "async_subagent_research_enabled", "conversation.runtime.async_subagent_research_enabled",
+    ),
+    "runtime.async_subagent_max_concurrent": (
+        "后台协查每角色并发上限", "后台协查并发上限", "异步子代理并发", "subagent并发", "重检索并发上限",
+        "async_subagent_max_concurrent", "conversation.runtime.async_subagent_max_concurrent",
+    ),
+    "runtime.async_subagent_timeout_seconds": (
+        "异步后台协查总超时", "异步后台协查总超时（秒）", "后台协查总超时", "后台协查超时",
+        "异步子代理超时", "subagent超时",
+        "async_subagent_timeout_seconds", "conversation.runtime.async_subagent_timeout_seconds",
+    ),
+    "runtime.async_subagent_max_steps": (
+        "异步后台协查最大步数", "后台协查最大步数", "后台协查步数",
+        "异步子代理步数", "subagent步数",
+        "async_subagent_max_steps", "conversation.runtime.async_subagent_max_steps",
     ),
     "qq_emoji_react.max_per_turn": (
         "贴表情", "表情上限", "单轮表情上限", "每轮贴表情", "无限贴表情", "不限制贴表情", "贴满表情", "qq_emoji_react",
@@ -289,6 +348,15 @@ PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "qq_emoji_react.allow_private": (
         "贴表情", "私聊贴表情", "私聊气泡表情", "私聊表情开关", "ActionFailed", "qq_emoji_react",
+    ),
+    "media.layered_image_decay_enabled": (
+        "多图分层清晰度衰减与图文互斥", "多图压缩", "图片压缩", "多图清晰度", "视觉压缩",
+        "多图分层衰减", "多图清晰度衰减", "视觉预算",
+        "图文互斥", "延迟懒编码", "640px", "128px", "layered_image_decay_enabled",
+    ),
+    "media.layered_image_active_max_edge": (
+        "近期活跃图片高清最长边", "活跃图片分辨率", "高清图片最长边", "看图清晰度",
+        "640px", "1024px", "layered_image_active_max_edge",
     ),
 }
 
@@ -330,6 +398,15 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
             target_field="background_streaming_policy",
             selector='[data-global-default-field="background_streaming_policy"], [data-streaming-policy-card]',
         ),
+    ),
+    "model.thinking_empty_reply_continuation_enabled": ConfigSearchMeta(
+        canonical_key="model.thinking_empty_reply_continuation_enabled",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="models", models_tab="fn", models_sub="cfg", root="#modelWorkspace",
+            selector="#modelWorkspace",
+        ),
+        host_hint_override="推理模型纯思考空回复原地自愈为插件全局回复容错设置，请在 AstrBot 后台「插件配置 → 模型」中修改。",
     ),
     "runtime.group_talk_value": ConfigSearchMeta(
         canonical_key="runtime.group_talk_value",
@@ -377,6 +454,15 @@ PLUGIN_CONFIG_META: dict[str, ConfigSearchMeta] = {
         ),
         host_hint_override="「群聊 KV 缓存安全延迟工具检索」为插件全局工具治理开关，请在 AstrBot 后台「插件配置 → 运行」中修改。",
     ),
+    "runtime.pre_first_token_steering_enabled": ConfigSearchMeta(
+        canonical_key="conversation.runtime.pre_first_token_steering_enabled",
+        ui_surface="host_config_only",
+        route=RouteSpec(
+            tab="decision", decision_view="tempo", root="#decisionReplyWorkspace",
+            selector="#decisionReplyWorkspace",
+        ),
+        host_hint_override="首字发出前实时补话打断为插件全局运行期设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+    ),
 }
 
 
@@ -385,6 +471,16 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
     direct = PLUGIN_CONFIG_META.get(path)
     if direct is not None:
         return direct
+    if path.startswith("runtime.async_subagent_"):
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="host_config_only",
+            route=RouteSpec(
+                tab="decision", decision_view="tempo", root="#groupToolBudgetWorkspace",
+                selector="#groupToolBudgetWorkspace",
+            ),
+            host_hint_override="重检索异步后台协查为插件全局运行期并发设置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        )
     if path.startswith("runtime.post_reply_sticker_"):
         return ConfigSearchMeta(
             canonical_key=path,
@@ -394,6 +490,16 @@ def resolve_plugin_config_meta(path: str) -> ConfigSearchMeta | None:
                 selector="#reactionConfigWorkspace",
             ),
             host_hint_override="「群聊回复后表情补片」相关参数请在 AstrBot 后台「插件配置 → 运行」中修改；下方可调整表情包向量匹配参数。",
+        )
+    if path.startswith("media.layered_image_"):
+        return ConfigSearchMeta(
+            canonical_key=path,
+            ui_surface="host_config_only",
+            route=RouteSpec(
+                tab="understanding", understanding_tab="image",
+                root="#contextImageWorkspace", selector="#contextImageWorkspace",
+            ),
+            host_hint_override="多图分层清晰度衰减与图文互斥为插件全局多模态预算设置，请在 AstrBot 后台「插件配置 → 多模态｜图片视觉预算与分层清晰度」中修改。",
         )
     if path.startswith(("runtime.tool_result_compaction_", "runtime.kv_history_compaction_")):
         return ConfigSearchMeta(
@@ -795,6 +901,28 @@ def laya_control_center_catalog() -> list[dict[str, Any]]:
             "aliases": [
                 "连续接话阈值", "群聊连续接话置信阈值", "Laya 置信度",
                 "followup_confidence_threshold", "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "lane_isolation_enabled",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 前后台车道硬隔离",
+            "hint": "将实时聊天决策与后台任务隔离到不同并发车道，避免后台批处理阻塞前台响应。",
+            "aliases": [
+                "前后台车道硬隔离", "车道隔离", "Laya 车道隔离", "前台防阻塞",
+                "lane_isolation_enabled", "laya.lane_isolation_enabled", "laya", "jev", "决策模型",
+            ],
+        },
+        {
+            "key": "foreground_max_concurrency",
+            "group": "decision.laya",
+            "section": "laya",
+            "label": "Laya 前台并行决策槽位上限",
+            "hint": "前台实时聊天车道允许同时发起的 Laya 决策并发上限（1–32，默认 8）。",
+            "aliases": [
+                "前台并发上限", "前台并行决策槽位", "Laya 前台并发", "并发槽位",
+                "foreground_max_concurrency", "laya.foreground_max_concurrency", "laya", "jev", "决策模型",
             ],
         },
         {

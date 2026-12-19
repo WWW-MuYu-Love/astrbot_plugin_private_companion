@@ -61,13 +61,19 @@ BACKGROUND_OUTPUT_NOTES = {
     "role_state": BACKGROUND_ROLE_WORK_OUTPUT_NOTE,
     "calendar_planning": BACKGROUND_ROLE_WORK_OUTPUT_NOTE,
     "role_self_review": (
-        "本轮是后台自我复盘。只输出一个 JSON 对象，顶层只允许 summary 和 guidance 两个字段："
-        "summary 是不超过 800 字的字符串；guidance 是最多 2 条的数组，每条必须且只能包含 "
+        "本轮是后台自我复盘。只输出一个 JSON 对象，顶层包含 summary、guidance，以及可选的 rule_feedback"
+        "（仅当本轮提供了 active_expression_rules 且有明确证据时返回，否则省略）："
+        "summary 是不超过 800 字的字符串；guidance 是最多 2 条的数组，每条包含 "
         "kind、observation、next_action、confidence、evidence_handles、expires_at。"
         "kind 只能取 try_next_time、keep、ask_user、no_change；confidence 是 0 到 1 的数字；"
-        "evidence_handles 从本轮 evidence[].handle 中至少选一个原样复制，保留完整前缀与内容；"
+        "evidence_handles 从本轮 evidence[].handle 中原样复制完整标识（kind 为 no_change 时可为空数组，其余至少选一个）；"
         "expires_at 是带时区的 ISO 8601 时间且晚于当前时间；next_action 写成角色给自己留心的一句短提醒。"
-        "不要输出顶层 review、candidates、safety_check 等其它结构，不要 Markdown 围栏或解释。"
+        "若返回 rule_feedback，每条包含 signal_id、verdict（positive|negative|neutral）与 evidence_handle。"
+        "不要输出顶层 review、candidates、safety_check 等其它包装结构，不要 Markdown 围栏或解释。"
+    ),
+    "poke_reply": (
+        "本轮是戳一戳即兴回复。只输出一个 JSON 对象，包含 text 字段（单行自然短句，决定跳过时写 [SKIP]），"
+        "不要 Markdown 围栏或 JSON 之外的解释。"
     ),
 }
 
@@ -541,39 +547,188 @@ def decode_response(response, wire):
     return decode_text_response(response.completion_text, wire)
 
 
+_CONTROL_TAG_RE = re.compile(r"<\s*(?:/?\s*[a-z_][\w.:-]*|\|)|&&[^&\r\n]{1,80}&&|\[\[", re.I)
+_BARE_SKIP_OR_META_RE = re.compile(r"\A(?:skip|none|null|no|true|false|drop|ok)\W*\Z", re.I)
+
+
+def salvage_clean_plain_text(
+    raw_text: str,
+    *,
+    mode: str,
+    refusal_terms: tuple[str, ...] = (),
+) -> ModelDraft | None:
+    """Controlled plain-text fallback strictly for post-retry natural prose.
+
+    Only accepts bounded, non-refusal, control-tag-free plain prose when
+    ``classify_wire_shape(raw_text) == "plain_text"``. Never salvages broken
+    JSON fragments, code fences, tool calls, or judge decisions.
+    """
+    if mode not in ("poke_reply", "proactive_write", "proactive_contact"):
+        return None
+    if not isinstance(raw_text, str):
+        return None
+    from companion_v2.model_gateway.refusal import matches_refusal_text
+    from companion_v2.model_gateway.response_diagnostics import classify_wire_shape
+
+    if classify_wire_shape(raw_text) != "plain_text":
+        return None
+    cleaned = raw_text.strip()
+    if not cleaned:
+        return None
+    if matches_refusal_text(cleaned, refusal_terms):
+        return None
+    if any(token in cleaned for token in ("{", "}", "```")):
+        return None
+    if _CONTROL_TAG_RE.search(cleaned) is not None:
+        return None
+    if cleaned.startswith("#"):
+        return None
+    if mode == "poke_reply":
+        if cleaned.upper() in ("[SKIP]", "SKIP"):
+            return ModelDraft("[SKIP]", ())
+        if "[" in cleaned or "]" in cleaned or len(cleaned) > 240 or cleaned.count("\n") > 2:
+            return None
+        return ModelDraft(cleaned, ())
+    if "[" in cleaned or "]" in cleaned or len(cleaned) > 400 or cleaned.count("\n") > 3:
+        return None
+    if _BARE_SKIP_OR_META_RE.match(cleaned) is not None:
+        return None
+    if mode == "proactive_write":
+        return ModelDraft(encode({"text": cleaned}), ())
+    return ModelDraft(
+        encode({"decision": "send", "text": cleaned, "decision_confidence": 0.75}),
+        (),
+    )
+
+
+def _is_truncated_empty_calendar_plan(value, *, truncated: bool) -> bool:
+    """Never mistake a length-truncated ``{"items": [`` for an intentional empty plan."""
+    if not truncated:
+        return False
+    if type(value) is list:
+        return len(value) == 0
+    if type(value) is dict:
+        if "items" in value and type(value["items"]) is list and len(value["items"]) == 0:
+            return True
+        if "changes" in value and type(value["changes"]) is list and len(value["changes"]) == 0:
+            return True
+        if set(value) == {"detail"} and not str(value.get("detail") or "").strip():
+            return True
+    return False
+
+
+def _calendar_planning_schema_hint():
+    return {
+        "type": ["object", "array"],
+        "properties": {
+            "items": {"type": "array"},
+            "changes": {"type": "array"},
+            "detail": {"type": "string"},
+            "exploration_queries": {"type": "array"},
+            "outfit_prompt": {"type": "string"},
+        },
+        "additionalProperties": False,
+    }
 def decode_text_response(raw_text, wire):
     """Decode a completed text response from a native non-OpenAI provider."""
     if not isinstance(raw_text, str) or len(raw_text) > 131072:
         raise ValueError("final result exceeds the wire limit")
     try:
         extracted = extract_unique_json_object(raw_text)
-    except json.JSONDecodeError:
-        if wire.output_format not in {"calendar_planning", "role_state"} or len(raw_text) > 65536:
+        if (
+            wire.output_format == "calendar_planning"
+            and extracted.parse_state == "salvaged"
+            and type(extracted.value) is dict
+            and not any(key in extracted.value for key in ("items", "changes", "detail"))
+        ):
+            # Guard against extract_unique_json_object pulling a nested item object
+            # out of a truncated outer {"items":[{...},{"title":"... wrapper.
+            raise ValueError("salvaged calendar object missing top-level planning key")
+    except ValueError as error:
+        if wire.output_format != "calendar_planning" and not isinstance(error, json.JSONDecodeError):
             raise
-        from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
+        if wire.output_format not in {"calendar_planning", "role_state", "poke_reply"} or len(raw_text) > 65536:
+            raise
+        if wire.output_format == "calendar_planning":
+            from companion_v2.execution.sap_json_repair import parse_json_value_tolerant
 
-        sap = parse_json_dict_tolerant(
-            raw_text,
-            allow_truncation_repair=wire.output_format == "role_state",
-            reject_duplicate_keys=True,
-            reject_nonfinite=True,
-        )
-        if not sap.ok or type(sap.value) is not dict or not sap.raw_span:
-            raise
-        remaining = raw_text.replace(sap.raw_span, "", 1)
-        if any(marker in remaining for marker in "{}[]"):
-            raise
-        value = sap.value
-        json_text = encode(value)
+            sap = parse_json_value_tolerant(
+                raw_text,
+                schema_hint=_calendar_planning_schema_hint(),
+                allow_truncation_repair=True,
+                reject_duplicate_keys=False,
+                reject_nonfinite=True,
+            )
+            if (
+                sap.ok
+                and type(sap.value) is dict
+                and not any(key in sap.value for key in ("items", "changes", "detail"))
+            ):
+                # If many extra top-level commentary keys caused schema_hint to prefer
+                # an inner item dict, fall back to the outermost left-to-right object.
+                outer = parse_json_value_tolerant(
+                    raw_text,
+                    schema_hint=None,
+                    allow_truncation_repair=True,
+                    reject_duplicate_keys=False,
+                    reject_nonfinite=True,
+                )
+                if outer.ok and (
+                    type(outer.value) is list
+                    or (
+                        type(outer.value) is dict
+                        and any(key in outer.value for key in ("items", "changes", "detail"))
+                    )
+                ):
+                    sap = outer
+            if not sap.ok or type(sap.value) not in (dict, list) or not sap.raw_span:
+                raise
+            if _is_truncated_empty_calendar_plan(sap.value, truncated=sap.truncated):
+                raise ValueError("truncated empty calendar planning payload")
+            value = sap.value
+            if type(value) is list:
+                if any(type(entry) is not dict for entry in value):
+                    raise ValueError("calendar planning array must contain objects")
+                value = {"items": value}
+            json_text = encode(value)
+        else:
+            from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
+
+            sap = parse_json_dict_tolerant(
+                raw_text,
+                allow_truncation_repair=wire.output_format == "role_state",
+                reject_duplicate_keys=True,
+                reject_nonfinite=True,
+            )
+            if not sap.ok or type(sap.value) is not dict or not sap.raw_span:
+                raise
+            remaining = raw_text.replace(sap.raw_span, "", 1)
+            if any(marker in remaining for marker in "{}[]"):
+                raise
+            value = sap.value
+            json_text = encode(value)
     else:
         json_text = extracted.json_text
         value = extracted.value
+        if wire.output_format == "calendar_planning" and type(value) is list:
+            if any(type(entry) is not dict for entry in value):
+                raise ValueError("calendar planning array must contain objects")
+            value = {"items": value}
+            json_text = encode(value)
         if extracted.parse_state == "salvaged":
             logger.warning(
                 "[CompanionV2] 模型响应包含对象外文本，已安全提取唯一 JSON 对象 "
                 "parse_state=salvaged output_format=%s raw_chars=%d json_chars=%d prose_chars=%d",
                 wire.output_format, len(raw_text), len(json_text), extracted.prose_chars,
             )
+    if wire.output_format == "poke_reply":
+        if not isinstance(value, dict) or max(len(raw_text), len(json_text)) > 65536:
+            raise ValueError("poke reply requires a bounded JSON object")
+        action = value.get("action", "text")
+        text = value.get("text")
+        if action != "text" or not isinstance(text, str) or not text.strip() or len(text) > 65536:
+            raise ValueError("poke reply JSON object requires non-empty text")
+        return ModelDraft(text.strip(), ()), ()
     if wire.output_format != "conversation":
         if not isinstance(value, dict) or max(len(raw_text), len(json_text)) > 65536:
             raise ValueError("private writing requires a bounded structured result")

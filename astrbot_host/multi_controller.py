@@ -41,7 +41,7 @@ from .storage_location import resolve_data_root, selected_backup_directory
 from .native_extensions import NativeExtensionRegistry, together_execution_binding
 from .native_extensions.builtins import MANAGED_EXTENSIONS, create_bundled_extensions
 from .settings import (DELIVERY_AUTHORIZATION_TTL, INSTALLATION_PREFIX, PROFILE_PATTERN,
-                       HostControlError, repair_host_policy_sections)
+                       HostControlError, read_stored_poke, repair_host_policy_sections)
 from .binding import describe_pin, event_identity, is_private_message, message_text, parse_bind_command
 from .calendar_command import receive_calendar_command
 from .binding_store import PendingBinding, binding_path, clear_binding, read_binding, write_binding
@@ -106,12 +106,12 @@ class AstrBotMultiController:
         self.poke_policy = PokePolicy()
         try:
             self.settings, self._storage_profile_root, self._adopting_legacy_profile = self._resolve_settings(config)
-            self.poke_policy = PokePolicy.parse(config.get("poke"))
+            self.poke_policy, _ = read_stored_poke(config.get("poke"))
             self.settings_error = None
         except (HostControlError, ValueError) as error:
             self.settings = None
             self.settings_error = (error if isinstance(error, HostControlError) else
-                                   HostControlError("host_poke_settings_invalid", str(error)))
+                                   HostControlError("staging_settings_invalid", str(error)))
         from .multi_api import MultiHostWebAPI
         self.web_api = MultiHostWebAPI(self)
 
@@ -138,7 +138,7 @@ class AstrBotMultiController:
     def refresh_settings(self, *, rebind_models: bool = True):
         try:
             self.settings, self._storage_profile_root, self._adopting_legacy_profile = self._resolve_settings(self.config)
-            self.poke_policy = PokePolicy.parse(self.config.get("poke"))
+            self.poke_policy, _ = read_stored_poke(self.config.get("poke"))
             self.settings_error = None
             if self.authority is not None:
                 self.authority.settings = self.settings
@@ -155,7 +155,7 @@ class AstrBotMultiController:
             self._storage_profile_root = None
             self._adopting_legacy_profile = False
             self.settings_error = (error if isinstance(error, HostControlError) else
-                                   HostControlError("host_poke_settings_invalid", str(error)))
+                                   HostControlError("staging_settings_invalid", str(error)))
 
     def _resolve_settings(self, config):
         settings = MultiHostSettings.parse(config)
@@ -602,6 +602,7 @@ class AstrBotMultiController:
                              "role_id": derive_role_id(binding.account_id, binding.persona_id)})
 
         from .multi_settings import MultiHostSettings
+        repair_host_policy_sections(candidate)
         MultiHostSettings.parse(candidate)
         save(candidate)
         self.refresh_settings()
@@ -1334,6 +1335,7 @@ class AstrBotMultiController:
             configured_slang_search_port(self.context, deepseek_provider_resolver=search_provider_resolver)),
             reaction_role_count=len({(item.bot_id, item.role_id) for item in self.settings.personas}))
         from companion_v2.decision import (
+            LANE_BACKGROUND_MEMORY,
             LAYA_DECISION_PORT_ATTR,
             LayaDecisionPort,
             register_laya_decision_port,
@@ -1351,6 +1353,7 @@ class AstrBotMultiController:
             )
 
         self.session.application.attach_laya_decision(laya_for_context)
+        self.session.application.poke_policy_resolver = lambda: self.poke_policy
         if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
             self._laya_decision_port = register_laya_decision_port(
                 LayaDecisionPort(lambda: build_laya_decision_service(
@@ -1360,6 +1363,7 @@ class AstrBotMultiController:
                     client_factory=LayaDecisionClient,
                     astrbot_context=self.context,
                     config=lambda: getattr(self, "config", None),
+                    default_lane=LANE_BACKGROUND_MEMORY,
                 )),
                 host_context=self.context,
             )
