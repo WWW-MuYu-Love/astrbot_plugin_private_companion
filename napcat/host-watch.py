@@ -126,7 +126,17 @@ def do_logout(ui):
     return r.returncode == 0
 
 def main():
-    if docker("inspect", "napcat").returncode != 0:
+    # 开机时容器可能还没起来：等最多10分钟再判无容器，避免watcher先退出后无人拉起
+    for i in range(120):
+        try:
+            if docker("inspect", "napcat").returncode == 0:
+                break
+        except Exception as e:
+            log("docker inspect wait:", repr(e)[:80])
+        if i == 0:
+            log("waiting napcat container...")
+        time.sleep(5)
+    else:
         log("no napcat container, exit")
         return
     lock = open(NAPCAT_DIR / "host-watch.lock", "w")
