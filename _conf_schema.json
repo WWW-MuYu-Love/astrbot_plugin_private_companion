@@ -165,37 +165,49 @@
         "description": "单轮最多贴表情数",
         "hint": "单轮回复允许贴表情的总数（0–200）。默认 0 表示不限制，随角色心意与 QQ 协议自然上限。",
         "type": "int",
-        "default": 0
+        "default": 0,
+        "min": 0,
+        "max": 200
       },
       "max_per_message": {
         "description": "单条消息最多贴表情数",
         "hint": "单条消息最多贴多少个不同表情（0–50）。默认 0 表示跟随 QQ 协议真实上限（约 20 枚，触发 65001 后自动优雅收口）。",
         "type": "int",
-        "default": 0
+        "default": 0,
+        "min": 0,
+        "max": 50
       },
       "max_messages_per_turn": {
         "description": "单轮最多跨消息数",
         "hint": "单轮最多同时给多少条不同的群聊消息贴表情（0–20）。默认 0 表示不限制（自然受同群最近 12 条消息白名单约束）。",
         "type": "int",
-        "default": 0
+        "default": 0,
+        "min": 0,
+        "max": 20
       },
       "group_rate_limit_per_min": {
         "description": "同群每分钟防风控上限",
         "hint": "单个群聊每分钟最多执行的贴表情次数（0–240）。默认 40（足够一次贴满单条消息并兼顾日常互动）；设为 0 表示关闭插件侧限频。",
         "type": "int",
-        "default": 40
+        "default": 40,
+        "min": 0,
+        "max": 240
       },
       "pacing_min_ms": {
         "description": "连贴最小点击间隔（毫秒）",
         "hint": "连续贴多个表情时的最小自然点击间隔（0–2000 ms），默认 220。长连贴（≥10 枚）会自动温和退避保护账号。",
         "type": "int",
-        "default": 220
+        "default": 220,
+        "min": 0,
+        "max": 2000
       },
       "pacing_max_ms": {
         "description": "连贴最大点击间隔（毫秒）",
         "hint": "连续贴多个表情时的最大自然点击间隔（0–2000 ms），默认 450。与最小间隔均设为 0 可关闭人工停顿。",
         "type": "int",
-        "default": 450
+        "default": 450,
+        "min": 0,
+        "max": 2000
       },
       "allow_private": {
         "description": "允许私聊贴表情",
@@ -582,9 +594,26 @@
         "type": "int",
         "default": 0
       },
+      "thinking_empty_reply_continuation_enabled": {
+        "description": "推理模型纯思考空回复原地自愈",
+        "hint": "默认开启。当 Gemini Thinking、DeepSeek-R1、Claude Thinking 等推理模型偶尔只输出思考过程、却把可见正文和工具调用全部留空时，自动保留既有思考上下文与 KV 缓存前缀，在原地补做严格最多 1 次轻量续写把正文接出来；若已发过气泡、已调过工具或命中安全拒答则绝不误触，续写后仍空时干净交回原有兜底，不死循环、不重复发半截话。",
+        "search_aliases": [
+          "推理模型纯思考空回复原地自愈",
+          "纯思考空回复",
+          "思考空回复自愈",
+          "原地续写",
+          "空正文自愈",
+          "Gemini Thinking",
+          "DeepSeek-R1",
+          "Claude Thinking",
+          "thinking_empty_reply_continuation_enabled"
+        ],
+        "type": "bool",
+        "default": true
+      },
       "background_streaming_policy": {
         "description": "后台任务流式传输策略",
-        "hint": "控制后台结构化任务是否使用流式传输（主对话不受影响）。inherit（默认，推荐）：沿用当前 Provider 与网关默认行为；off：后台结构化任务显式走非流式请求；on：后台任务显式启用流式保活。无论何种设置，若流式请求在零可见输出时触发 EmptyModelOutputError，都会自动执行单次非流式重试兜底。",
+        "hint": "控制后台结构化任务是否使用流式传输（主对话不受影响）。inherit（默认，推荐）：跟随当前 Provider 与主配置流式传输策略，保持原生流式与前缀缓存命中；on：后台任务显式启用流式保活，适用于长生成易被代理 524 断开的兼容中转站；off：后台结构化 JSON 任务显式切换非流式请求（仅按需手动开启）。",
         "type": "string",
         "options": [
           "inherit",
@@ -698,6 +727,19 @@
         "hint": "留空使用默认提示，最多 4000 字。{{split_marker}} 会替换成完整分段标记。",
         "type": "text",
         "default": ""
+      },
+      "strip_trailing_bubble_comma": {
+        "description": "气泡断句自动去尾逗号",
+        "hint": "默认开启。拆成多条 QQ 气泡时自动剥离口语气泡末尾孤零零的逗号、顿号或分号（保留问号、感叹号、波浪号与省略号），自动保护代码块、网址、数字列表与未闭合引号，并内置字符零篡改校验，更像真人打字。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "去尾逗号",
+          "气泡逗号",
+          "断句逗号",
+          "尾逗号",
+          "strip_trailing_bubble_comma"
+        ]
       }
     }
   },
@@ -1176,6 +1218,81 @@
         "minimum": 0,
         "maximum": 30
       },
+      "super_poke_enabled": {
+        "description": "五连戳彩蛋",
+        "type": "bool",
+        "default": false
+      },
+      "super_poke_back_only_enabled": {
+        "description": "只回戳时也允许触发彩蛋",
+        "hint": "只增加回戳次数，保持原来的文字回复决定。回复或回戳概率为零时不触发彩蛋。",
+        "type": "bool",
+        "default": false
+      },
+      "super_poke_probability": {
+        "description": "符合条件时的彩蛋概率",
+        "type": "float",
+        "default": 0.01,
+        "minimum": 0.0,
+        "maximum": 1.0
+      },
+      "super_poke_times": {
+        "description": "触发彩蛋时回戳的总次数",
+        "type": "int",
+        "default": 5,
+        "minimum": 2,
+        "maximum": 5
+      },
+      "super_poke_cooldown_seconds": {
+        "description": "同一会话中同一人的彩蛋间隔（秒）",
+        "type": "int",
+        "default": 300,
+        "minimum": 0,
+        "maximum": 86400
+      },
+      "super_poke_trigger_mode": {
+        "description": "五连戳彩蛋触发方式",
+        "hint": "laya_semantic（默认推荐）：由 Laya 语义识别撒娇/调皮气氛自然触发；hybrid：语义与小概率混合触发；probability：仅按上方固定概率随机触发。",
+        "type": "string",
+        "options": [
+          "laya_semantic",
+          "hybrid",
+          "probability"
+        ],
+        "default": "laya_semantic"
+      },
+      "tool_max_times": {
+        "description": "主动戳一戳工具单次最大连戳次数",
+        "hint": "限制模型主动调用戳一戳工具时单次允许的连戳上限（1–5 下，默认 5 下）。",
+        "type": "int",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 5
+      },
+      "tool_rate_limit_per_min": {
+        "description": "主动戳一戳每分钟限频上限",
+        "hint": "同会话每分钟允许主动戳一戳的最高次数（0–60，默认 12；0 表示关闭插件侧限频）。",
+        "type": "int",
+        "default": 12,
+        "minimum": 0,
+        "maximum": 60
+      },
+      "poke_pacing_min_ms": {
+        "description": "连戳最小手指节拍间隔（毫秒）",
+        "hint": "连戳多下时每下之间的最短随机点击间隔（100–2000 毫秒，默认 350）。",
+        "type": "int",
+        "default": 350,
+        "minimum": 100,
+        "maximum": 2000
+      },
+      "poke_pacing_max_ms": {
+        "description": "连戳最大手指节拍间隔（毫秒）",
+        "hint": "连戳多下时每下之间的最长随机点击间隔（100–3000 毫秒，默认 700，须不小于最小间隔）。",
+        "type": "int",
+        "default": 700,
+        "minimum": 100,
+        "maximum": 3000
+      },
       "poke_response_mode": {
         "description": "戳一戳响应模式",
         "hint": "控制文字回复与回戳的组合方式：independent（独立判定回复与回戳，支持纯回戳不发文字）、weighted_pool（权重随机池）、after_reply_legacy（仅回复后再回戳）。",
@@ -1399,11 +1516,126 @@
         "min": 0.0,
         "max": 1.0
       },
+      "post_reply_sticker_placement_mode": {
+        "description": "表情包位置自然编排",
+        "hint": "控制群聊顺手配表情的位置节奏。选 after_text（默认）时表情始终附在文字后面；选 natural_mixed 时，短句强情绪回复会自动穿插「先甩表情再吐槽」或低概率「直接单甩一张表情包」，涉及问句、数字、链接或严肃话题时绝不吞字。",
+        "type": "string",
+        "options": [
+          "after_text",
+          "natural_mixed"
+        ],
+        "default": "after_text",
+        "search_aliases": [
+          "表情位置",
+          "先发表情再说话",
+          "单发表情包",
+          "表情自然混排",
+          "文前表情"
+        ]
+      },
+      "post_reply_sticker_context_borrow_enabled": {
+        "description": "群聊顺手「偷图」接梗",
+        "hint": "默认关闭。开启后仅在内存中短暂记住本群最近 10 分钟内群友发过的最多 8 张表情包（绝不写入永久图库、过期自动清空），接梗或气氛热闹时偶尔低频顺手复用接话，自带防刷屏冷却且零额外模型调用。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "偷图",
+          "顺手偷图",
+          "偷群友表情",
+          "接梗表情",
+          "群友表情复用"
+        ]
+      },
       "group_tool_discovery_enabled": {
         "description": "启用群聊 KV 缓存安全延迟工具检索",
         "hint": "默认关闭。开启后在群聊仅静态展开高频核心工具与 companion_tool_search，显著压降工具 Schema 体积且保持 tools_hash 跨轮 100% 恒定。",
         "type": "bool",
         "default": false
+      },
+      "pre_first_token_steering_enabled": {
+        "description": "首字发出前实时补话打断",
+        "hint": "默认开启。角色还在思考、尚未发出第 1 条可见气泡且未执行不可逆副作用工具时，若当前对话者或群内显式 @ 补发新消息，自动取消在途旧请求并将新补充无缝合并重跑一次（单轮最多打断 1 次防活锁）；一旦首泡开始发送或已执行发图/发消息/戳一戳/写日历等副作用工具则绝不打断，顺延为下一轮自然补充。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "首字发出前实时补话打断",
+          "实时打断",
+          "思考中补话",
+          "steering",
+          "中途改口",
+          "首字前打断",
+          "补话合并",
+          "pre_first_token_steering_enabled",
+          "conversation.runtime.pre_first_token_steering_enabled",
+          "runtime.pre_first_token_steering_enabled"
+        ]
+      },
+      "async_subagent_research_enabled": {
+        "description": "重检索异步后台协查",
+        "hint": "默认开启。遇到需要连续多步翻阅知识库、交叉比对多个网页或长篇背景核实的耗时查证时，主角色先按自然口吻随口应一声并立刻释放群聊队列照常聊天，由只读后台协查子代理在干净独立上下文中异步完成查证后再精准回流原会话接话，彻底避免长检索堵死群聊数分钟。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "重检索异步后台协查",
+          "后台查资料",
+          "异步子代理",
+          "subagent",
+          "群聊卡顿",
+          "不堵队列",
+          "后台协查",
+          "async_subagent_research_enabled",
+          "conversation.runtime.async_subagent_research_enabled"
+        ]
+      },
+      "async_subagent_max_concurrent": {
+        "description": "后台协查每角色并发上限",
+        "hint": "范围 1–3，默认 3。单个角色同时允许运行的只读后台协查子代理数量上限；超过上限时优雅降级提示当前名额已满，避免过多并发长检索争抢模型与带宽资源。仅在开启「重检索异步后台协查」时生效。",
+        "type": "int",
+        "default": 3,
+        "min": 1,
+        "max": 3,
+        "search_aliases": [
+          "后台协查并发上限",
+          "异步子代理并发",
+          "subagent并发",
+          "重检索并发上限",
+          "async_subagent_max_concurrent",
+          "conversation.runtime.async_subagent_max_concurrent"
+        ]
+      },
+      "async_subagent_timeout_seconds": {
+        "description": "异步后台协查总超时（秒）",
+        "hint": "范围 15–600 秒，默认 180 秒。这是后台只读协查子代理在后台安心翻阅知识库、抓取比对网页的真实工作总时长预算——与主会话 <4 秒先自然应声并释放群队列完全独立，绝非 4 秒超时；外层任务信封会自动放宽至不低于本项设置，绝不会被较短的全局/母项超时静默截断。",
+        "type": "int",
+        "default": 180,
+        "min": 15,
+        "max": 600,
+        "search_aliases": [
+          "异步后台协查总超时",
+          "后台协查总超时",
+          "后台协查超时",
+          "异步子代理超时",
+          "subagent超时",
+          "async_subagent_timeout_seconds",
+          "conversation.runtime.async_subagent_timeout_seconds"
+        ]
+      },
+      "async_subagent_max_steps": {
+        "description": "异步后台协查最大步数",
+        "hint": "范围 1–20 步，默认 8 步。控制单次后台只读协查最多可执行的检索/推理步数上限；主模型未显式指定步数时默认按此上限执行，查到核心依据会提前收手不凑步数。",
+        "type": "int",
+        "default": 8,
+        "min": 1,
+        "max": 20,
+        "search_aliases": [
+          "异步后台协查最大步数",
+          "后台协查最大步数",
+          "后台协查步数",
+          "异步子代理步数",
+          "subagent步数",
+          "async_subagent_max_steps",
+          "conversation.runtime.async_subagent_max_steps"
+        ]
       },
       "forward_max_nodes": {
         "description": "单次合并转发最多读取节点数",
@@ -1434,6 +1666,46 @@
         "type": "bool",
         "default": true,
         "invisible": true
+      }
+    }
+  },
+  "media": {
+    "description": "多模态｜图片视觉预算与分层清晰度",
+    "hint": "控制多轮历史图片的清晰度分层衰减与图文互斥，兼顾近期看图细节与长聊天视觉 Token 预算。",
+    "type": "object",
+    "items": {
+      "layered_image_decay_enabled": {
+        "description": "多图分层清晰度衰减与图文互斥",
+        "hint": "默认开启。多轮聊天中最近 3 张活跃图片保持高清细节，第 4～6 张较早历史图自动缩成 128px 轻量缩略图，超过 6 张配额的更早图片自动退回纯文字描述；凡作为真实图片传给模型的消息会自动去掉正文里重复的 [图片：...] 文字占位，滑出配额后立刻无损恢复文字描述，且只对保留下来的图片做解码和压缩，省约一半视觉 Token 又不丢上下文。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "多图分层衰减",
+          "多图清晰度衰减",
+          "视觉预算",
+          "图文互斥",
+          "延迟懒编码",
+          "缩略图衰减",
+          "640px",
+          "128px",
+          "layered_image_decay_enabled"
+        ]
+      },
+      "layered_image_active_max_edge": {
+        "description": "近期活跃图片高清最长边（像素）",
+        "hint": "范围 256–1024，默认 640 像素（兼顾清晰度与视觉 Token 成本）；高配或精细看图场景可调高至 1024 像素。仅在开启「多图分层清晰度衰减与图文互斥」时生效。",
+        "type": "int",
+        "default": 640,
+        "min": 256,
+        "max": 1024,
+        "search_aliases": [
+          "活跃图片分辨率",
+          "高清图片最长边",
+          "看图清晰度",
+          "1024px",
+          "640px",
+          "layered_image_active_max_edge"
+        ]
       }
     }
   },

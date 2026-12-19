@@ -39,7 +39,12 @@ from companion_v2.conversation.tool_discovery import (
 )
 from companion_v2.conversation.tool_loop import READ_ACTIONS, consolidated_agenda_specs, specification
 from companion_v2.conversation.native_tool_media import native_image_data
-from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
+from companion_v2.execution.background_research import (
+    DELEGATE_RESEARCH_ACTION,
+    DELEGATE_RESEARCH_SPEC,
+    SUBAGENT_TOOL_LINE,
+)
+from companion_v2.execution.models import SideEffect, TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.model_gateway.models import ToolSpec, portable_tool_schema
@@ -192,10 +197,11 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-12-11.2"
+TOOL_MANIFEST_VERSION = "2026-12-16.2"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
-                         "reaction.search", "slang.search", "group.people", "group.behavior.learn")
+                         "reaction.search", "slang.search", "group.people", "group.behavior.learn",
+                         DELEGATE_RESEARCH_ACTION)
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
 LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
@@ -283,7 +289,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "agenda"
     if owner in ("calendar", "state_review", "contact_pause"):
         return "calendar"
-    if owner == "memory":
+    if owner in ("memory", "background_research"):
         return "memory"
     if owner in ("source", "growth", "relationships", "timeline", "acquaintance", "bookshelf"):
         return "records"
@@ -368,7 +374,7 @@ TOOL_INSTRUCTION = """陪伴工具作用于当前会话与角色，日常聊天�
 对方接受刚提出的具体游戏、共处或通话邀请时，调用当前开放的对应工具创建或接续活动，以成功结果为准并给出完整房间链接，不用口头报坐标代替真实对局。不编链接，不在入口未就绪或工具未开放时声称已建房、开局或拨通。
 按完整本轮原话分清双方先手与颜色，已被更正的旧选择不沿用。human_side 是用户方：五子棋中“你执黑”“你先下”或点名角色“黑先”表示角色黑、用户白，human_side=white；“我执黑”“我先下”才是 human_side=black。
 access_scope=same_device 的链接仅供运行 AstrBot 的电脑使用；public_access=unavailable 表示公网入口未就绪，不能把本机链接说成手机或外网入口。
-对方明确点名要你戳一戳/拍一拍某个人时，调用 interaction.poke，target 用对方给出的昵称、群名片或 QQ；只戳被点名的人，不猜同名，同一轮对同一人只戳一次。不要用文字假装已经戳过；结果未知时如实说明，不重复调用。"""
+想戳一戳/拍一拍对方或群友时（对方要求或兴之所至皆可），调用 interaction.poke（群聊填 target 不猜同名，私聊可省；times=1..5 按你此刻真实性格与心情自主决定戳几下）。别只用文字假装已经戳过；结合返回的 delivered_times 自然回应，结果未知时如实说明，不重复调用。"""
 GROUP_PEOPLE_ACTION = "group.people"
 GROUP_PEOPLE_SPEC = ToolSpec(
     GROUP_PEOPLE_ACTION,
@@ -814,6 +820,7 @@ class CoreReplyToolSession:
     def __init__(self, event, state, application):
         self.event, self.state, self.application = event, state, application
         self.prepared = state["prepared"]
+        self._catalog_cache = {}
         self.context = _field(self.prepared, "context")
         if not isinstance(self.context, TaskContext) or not callable(state.get("authorize")):
             raise TaskError("core_tool_context_invalid", "core tools require the admitted event context")
@@ -928,10 +935,14 @@ class CoreReplyToolSession:
         from .group_roster import external_handles_group_people
         return external_handles_group_people(self.application, self.event)
 
-    def _manifest_cache_key(self, *, include_folded_capabilities: bool = False):
+    def _background_research_enabled(self) -> bool:
+        """Static window/config switch for mounting ``research.delegate_background``."""
+        from .core_reply_background_research import is_background_research_enabled
+        return is_background_research_enabled(self.application, self.prepared)
+
+    def _manifest_cache_key(self, revision, *, include_folded_capabilities: bool = False):
         runtime = getattr(self.application, "runtime", None)
-        epoch_token = capability_config_epoch_token(runtime)
-        if epoch_token is None:
+        if revision is None:
             return None
         app = self.application
         context = self.context
@@ -983,7 +994,7 @@ class CoreReplyToolSession:
             phone_configured,
         )
         return (
-            epoch_token,
+            revision,
             id(app),
             id(tools),
             role_id,
@@ -1005,27 +1016,28 @@ class CoreReplyToolSession:
             mem_external,
             grp_external,
             grp_people_external,
+            self._background_research_enabled(),
             _field(self.prepared, "native_input") is not None,
         )
 
     def catalog(self, *, include_folded_capabilities: bool = False):
-        turn_cache = getattr(self, "_catalog_cache", None)
-        cache_slot = bool(include_folded_capabilities)
-        if isinstance(turn_cache, dict) and cache_slot in turn_cache:
-            return turn_cache[cache_slot]
         app = self.application
+        # A private grant can change while a tool is awaiting a model response.
+        revision = capability_config_epoch_token(getattr(app, "runtime", None))
+        cache_slot = bool(include_folded_capabilities)
+        cached_turn = self._catalog_cache.get(cache_slot)
+        if revision is not None and cached_turn is not None and cached_turn[0] == revision:
+            return cached_turn[1]
         app.require_running()
         cache_key = self._manifest_cache_key(
-            include_folded_capabilities=include_folded_capabilities,
+            revision, include_folded_capabilities=include_folded_capabilities,
         )
         if cache_key is not None:
             with _MANIFEST_CACHE_LOCK:
                 app_bucket = _manifest_cache_bucket(app, create=False)
                 cached = app_bucket.get(cache_key) if app_bucket is not None else None
             if cached is not None:
-                if not isinstance(turn_cache, dict):
-                    self._catalog_cache = {}
-                self._catalog_cache[cache_slot] = cached
+                self._catalog_cache[cache_slot] = (revision, cached)
                 return cached
         result = self._build_catalog(
             include_folded_capabilities=include_folded_capabilities,
@@ -1038,9 +1050,7 @@ class CoreReplyToolSession:
                         oldest = next(iter(app_bucket))
                         app_bucket.pop(oldest, None)
                     app_bucket[cache_key] = result
-        if not isinstance(turn_cache, dict):
-            self._catalog_cache = {}
-        self._catalog_cache[cache_slot] = result
+            self._catalog_cache[cache_slot] = (revision, result)
         return result
 
     def _build_catalog(self, *, include_folded_capabilities: bool = False):
@@ -1162,6 +1172,8 @@ class CoreReplyToolSession:
         if (context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE)
                 and getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "") != "wechat_native"):
             offered.append(_OfferedTool(POKE_SPEC, "interaction"))
+        if context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE) and self._background_research_enabled():
+            offered.append(_OfferedTool(DELEGATE_RESEARCH_SPEC, "background_research"))
         if self.context.scope.kind is ScopeKind.GROUP and self.group_tool_profile in ("lean", "standard"):
             # Expose camera strictly by window/role configuration (already
             # filtered by external.catalog_for), never by current speaker, so
@@ -1356,63 +1368,209 @@ class CoreReplyToolSession:
                 result["memory_evidence_handle"] = query.offer(self.context, "memory:" + self.turn_id, captured)
         return result
 
-    async def poke(self, arguments):
-        """戳一戳当前会话里被点名的成员；私聊戳当前对话人。
+    def _active_poke_settings(self):
+        from companion_v2.conversation.pokes import (
+            ACTIVE_POKE_PACING_MAX_MS,
+            ACTIVE_POKE_PACING_MIN_MS,
+            DEFAULT_POKE_PACING_MAX_MS,
+            DEFAULT_POKE_PACING_MIN_MS,
+            DEFAULT_TOOL_MAX_TIMES,
+            DEFAULT_TOOL_RATE_LIMIT_PER_MIN,
+            MAX_BACK_TIMES,
+            PokePolicy,
+            ToolPokeRateLimiter,
+        )
 
-        这是旧版"主动戳一戳"的按需入口：只做一次平台动作，不写记忆、不建任务、
-        不重试。群聊必须给 target，解析不到就失败并要求补 QQ，绝不猜同名。
-        """
+        policy = None
+        resolver = getattr(self.application, "poke_policy_resolver", None)
+        if callable(resolver):
+            try:
+                policy = resolver()
+            except Exception:
+                policy = None
+        if policy is None:
+            policy = getattr(self.application, "poke_policy", None) or _field(self.prepared, "poke_policy")
+        if isinstance(policy, PokePolicy):
+            max_times = max(1, min(MAX_BACK_TIMES, int(policy.tool_max_times)))
+            rate_limit = max(0, min(60, int(policy.tool_rate_limit_per_min)))
+            if (
+                policy.poke_pacing_min_ms != DEFAULT_POKE_PACING_MIN_MS
+                or policy.poke_pacing_max_ms != DEFAULT_POKE_PACING_MAX_MS
+            ):
+                pacing_min_ms = int(policy.poke_pacing_min_ms)
+                pacing_max_ms = max(pacing_min_ms, int(policy.poke_pacing_max_ms))
+            else:
+                pacing_min_ms = ACTIVE_POKE_PACING_MIN_MS
+                pacing_max_ms = ACTIVE_POKE_PACING_MAX_MS
+        else:
+            max_times = DEFAULT_TOOL_MAX_TIMES
+            rate_limit = DEFAULT_TOOL_RATE_LIMIT_PER_MIN
+            pacing_min_ms = ACTIVE_POKE_PACING_MIN_MS
+            pacing_max_ms = ACTIVE_POKE_PACING_MAX_MS
+        limiter = getattr(self.application, "_tool_poke_rate_limiter", None)
+        if not isinstance(limiter, ToolPokeRateLimiter):
+            limiter = ToolPokeRateLimiter()
+            try:
+                setattr(self.application, "_tool_poke_rate_limiter", limiter)
+            except Exception:
+                pass
+        return max_times, rate_limit, pacing_min_ms, pacing_max_ms, limiter
+
+    async def poke(self, arguments):
+        """戳一戳当前会话里的对象（支持自然连戳 times=1..tool_max_times）；私聊默认戳当前对话人。"""
+        from companion_v2.conversation.pokes import sample_poke_pacing_seconds
+
         scope = self.context.scope
         target = arguments.get("target")
         hint = " ".join(target.split()) if isinstance(target, str) else ""
-        attempted = self.state.setdefault("interaction_pokes", [])
-        unconfirmed = self.state.setdefault("interaction_poke_unconfirmed", set())
-        if len(attempted) >= 2:
-            raise TaskError("interaction_poke_limit", "本轮已经戳过，先回应对方。")
-        bot = getattr(self.event, "bot", None)
-        call = getattr(bot, "call_action", None)
-        if not callable(call):
-            raise TaskError("interaction_unavailable", "当前平台没有可用的戳一戳通道。")
-        if scope.kind is ScopeKind.PRIVATE:
-            user_id, display = str(scope.native_scope_id), hint or str(scope.native_scope_id)
-        else:
-            if not hint:
-                raise TaskError("interaction_target_required", "群聊里要说明戳谁，填昵称、群名片或 QQ。")
-            user_id, display = await self._resolve_group_member(call, hint)
-        key = (str(scope.native_scope_id), user_id)
-        if key in unconfirmed:
-            raise TaskError("interaction_poke_unconfirmed", "上一次戳的结果没有确认，不要重复调用。")
-        if key in attempted:
-            raise TaskError("interaction_poke_repeated", "同一个人本轮只戳一次。")
-        if not user_id.isdigit() or not str(scope.native_scope_id).isdigit():
-            raise TaskError("interaction_unavailable", "当前会话不是数字账号，无法戳一戳。")
-        action = "group_poke" if scope.kind is ScopeKind.GROUP else "friend_poke"
-        params = {"user_id": int(user_id)}
-        if scope.kind is ScopeKind.GROUP:
-            params["group_id"] = int(scope.native_scope_id)
-        try:
-            await call(action, **params)
-        except Exception:  # noqa: BLE001 - 平台调用失败就是未确认，不重试
-            attempted.append(key)
-            unconfirmed.add(key)
-            raise TaskError("interaction_poke_unknown", "戳一戳没有拿到平台确认；不要重复调用。") from None
-        attempted.append(key)
+        raw_times = arguments.get("times", 1)
+        if raw_times is None:
+            raw_times = 1
+        if isinstance(raw_times, bool) or not isinstance(raw_times, int) or raw_times < 1:
+            raise TaskError("interaction_poke_invalid_times", "times 必须是大于等于 1 的整数。")
+        requested_times = int(raw_times)
+
+        tool_max_times, rate_limit_per_min, pacing_min_ms, pacing_max_ms, rate_limiter = self._active_poke_settings()
+        poke_lock = self.state.get("_interaction_poke_lock")
+        if not isinstance(poke_lock, asyncio.Lock):
+            poke_lock = asyncio.Lock()
+            self.state["_interaction_poke_lock"] = poke_lock
+
+        from .core_reply import is_core_reply_turn_discarded
         from .core_reply_idempotency import record_turn_delivery
-        record_turn_delivery(
-            self.event,
-            tool="companion_v2_interaction_poke",
-            target_session=getattr(self.event, "unified_msg_origin", ""),
-            current_session=getattr(self.event, "unified_msg_origin", ""),
-            modality="action_only",
-            has_text=False,
-            has_mention=False,
-            has_media=False,
-            finish_turn=False,
-            confirmed=True,
+        from .core_reply_steering import mark_steering_side_effect_executed
+
+        async with poke_lock:
+            self.assert_current()
+            if is_core_reply_turn_discarded(self.event):
+                raise TaskError("interaction_poke_aborted", "当前回复已中止，取消戳一戳。")
+            unconfirmed = self.state.setdefault("interaction_poke_unconfirmed", set())
+            turn_delivered = int(self.state.get("interaction_poke_delivered", 0) or 0)
+            turn_remaining = max(0, tool_max_times - turn_delivered)
+            if turn_remaining <= 0:
+                raise TaskError("interaction_poke_limit", f"本轮戳一戳次数已达上限（{tool_max_times} 次），先回应对方。")
+
+            bot = getattr(self.event, "bot", None)
+            call = getattr(bot, "call_action", None)
+            if not callable(call):
+                raise TaskError("interaction_unavailable", "当前平台没有可用的戳一戳通道。")
+            if scope.kind is ScopeKind.PRIVATE:
+                user_id, display = str(scope.native_scope_id), hint or str(scope.native_scope_id)
+            else:
+                if not hint:
+                    raise TaskError("interaction_target_required", "群聊里要说明戳谁，填昵称、群名片或 QQ。")
+                user_id, display = await self._resolve_group_member(call, hint)
+            key = (str(scope.native_scope_id), user_id)
+            if key in unconfirmed:
+                raise TaskError("interaction_poke_unconfirmed", "上一次戳的结果没有确认，不要重复调用。")
+            if not user_id.isdigit() or not str(scope.native_scope_id).isdigit():
+                raise TaskError("interaction_unavailable", "当前会话不是数字账号，无法戳一戳。")
+            if str(scope.account_id or "").strip() and str(user_id) == str(scope.account_id).strip():
+                raise TaskError("interaction_poke_self_unsupported", "不能戳机器人自己。")
+
+            effective_times = min(requested_times, tool_max_times, turn_remaining)
+            rate_scope_key = f"{scope.platform}:{scope.account_id}:{scope.kind.value}:{scope.native_scope_id}"
+            rate_limited = False
+            rate_remaining = rate_limiter.remaining(rate_scope_key, limit_per_min=rate_limit_per_min)
+            if rate_remaining is not None:
+                if rate_remaining <= 0:
+                    raise TaskError(
+                        "interaction_poke_rate_limited",
+                        f"当前会话一分钟内戳一戳已达防风控上限（{rate_limit_per_min} 次/分），稍后再戳。",
+                    )
+                if effective_times > rate_remaining:
+                    effective_times = rate_remaining
+                    rate_limited = True
+            capped = effective_times < requested_times
+
+            action = "group_poke" if scope.kind is ScopeKind.GROUP else "friend_poke"
+            params = {"user_id": int(user_id)}
+            if scope.kind is ScopeKind.GROUP:
+                params["group_id"] = int(scope.native_scope_id)
+
+            # Resolving a group member may yield to a newer turn. Claim the
+            # side effect immediately before the first platform call.
+            if is_core_reply_turn_discarded(self.event):
+                raise TaskError("interaction_poke_aborted", "当前回复已中止，取消戳一戳。")
+            mark_steering_side_effect_executed(
+                self.event, "interaction.poke", side_effect=SideEffect.MESSAGE_DELIVERY, effect="unknown",
+            )
+            delivered = 0
+            failed_midway = False
+            aborted_midway = False
+            in_flight_call = False
+            try:
+                for step in range(effective_times):
+                    if step > 0:
+                        delay = sample_poke_pacing_seconds(pacing_min_ms, pacing_max_ms)
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        try:
+                            self.assert_current()
+                        except TaskError:
+                            aborted_midway = True
+                            break
+                        if is_core_reply_turn_discarded(self.event):
+                            aborted_midway = True
+                            break
+                    in_flight_call = True
+                    try:
+                        await asyncio.wait_for(call(action, **params), timeout=10.0)
+                    except asyncio.CancelledError:
+                        unconfirmed.add(key)
+                        raise
+                    except Exception:  # noqa: BLE001 - 平台调用失败就是未确认，不盲目重试
+                        unconfirmed.add(key)
+                        if delivered == 0:
+                            raise TaskError("interaction_poke_unknown", "戳一戳没有拿到平台确认；不要重复调用。") from None
+                        failed_midway = True
+                        break
+                    finally:
+                        in_flight_call = False
+                    delivered += 1
+                    self.state["interaction_poke_delivered"] = int(self.state.get("interaction_poke_delivered", 0) or 0) + 1
+                    rate_limiter.record(rate_scope_key, count=1)
+            except asyncio.CancelledError:
+                if in_flight_call:
+                    unconfirmed.add(key)
+                raise
+            finally:
+                if delivered > 0:
+                    record_turn_delivery(
+                        self.event,
+                        tool="companion_v2_interaction_poke",
+                        target_session=getattr(self.event, "unified_msg_origin", ""),
+                        current_session=getattr(self.event, "unified_msg_origin", ""),
+                        modality="action_only",
+                        has_text=False,
+                        has_mention=False,
+                        has_media=False,
+                        finish_turn=False,
+                        confirmed=True,
+                    )
+
+        logger.info(
+            "[CompanionV2] 按需戳一戳 action=%s target=%s requested=%d effective=%d delivered=%d",
+            action, user_id, requested_times, effective_times, delivered,
         )
-        logger.info("[CompanionV2] 按需戳一戳 action=%s target=%s", action, user_id)
-        return {"state": "succeeded", "effect": "committed",
-                "payload": {"action": action, "target": user_id, "display": display}}
+        payload = {
+            "action": action,
+            "target": user_id,
+            "display": display,
+            "requested_times": requested_times,
+            "effective_times": effective_times,
+            "delivered_times": delivered,
+            "capped": capped,
+        }
+        if rate_limited:
+            payload["rate_limited"] = True
+        if aborted_midway:
+            payload["aborted_midway"] = True
+            return {"state": "partial", "effect": "committed", "payload": payload}
+        if failed_midway:
+            payload["remaining_unconfirmed"] = effective_times - delivered
+            return {"state": "partial", "effect": "committed", "payload": payload}
+        return {"state": "succeeded", "effect": "committed", "payload": payload}
 
     def _resolve_multitarget_member(self, hint: str, *, candidates: list[str] | None = None):
         """Fallback member resolution using active non-recalled ``GROUP_MULTITARGET_EXTRA`` slots."""
@@ -1655,6 +1813,15 @@ class CoreReplyToolSession:
                         lambda _: maintenance.review_command(self.context, **arguments))
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
+            elif offered.owner == "background_research":
+                from .core_reply_background_research import execute_core_background_research
+                try:
+                    call_id = native_call_id(wrapper, action, arguments)
+                except TaskError:
+                    call_id = "subagent-" + digest([self.turn_id, action, arguments])[:16]
+                receipt_json = await execute_core_background_research(self, wrapper, call_id, arguments)
+                await self.authorize(wrapper)
+                return receipt_json
             elif offered.owner == "group_people":
                 compact_json = await self._group_people(arguments)
                 await self.authorize(wrapper)
@@ -1762,18 +1929,21 @@ class CoreReplyToolSession:
                 if action == "slang.learn":
                     await self.wait_source()
                 semantic = self.application.tools.semantic
-                result = await executor_for(self.application).local_async(self, call_id, action, arguments,
-                    lambda: semantic.execute_native(self.context, self.turn_id, call_id, action, arguments),
-                    effectful=action == "slang.learn")
-                result = semantic.validate_native(self.context, self.turn_id, call_id, action, result)
+                operation, result = await executor_for(self.application).local_async_operation(
+                    self, call_id, action, arguments,
+                    lambda owner_id: semantic.execute_native(self.context, self.turn_id, owner_id, action, arguments),
+                    effectful=action == "slang.learn",
+                )
+                owner_id = operation.get("owner_call_id", call_id)
+                result = semantic.validate_native(self.context, self.turn_id, owner_id, action, result)
                 if result["state"] == "succeeded" and action == "reaction.search":
                     reaction = self.state.get("_reaction_reply")
                     if isinstance(reaction, dict):
                         reaction["attempted"] = True
                     result["_images"] = semantic.reactions.native_images(
-                        self.context, self.turn_id, call_id, result["payload"])
+                        self.context, self.turn_id, owner_id, result["payload"])
                     from .core_reply_reactions import offer_core_reactions
-                    offer_core_reactions(self.event, self, call_id, result["payload"], result["_images"])
+                    offer_core_reactions(self.event, self, operation, result["payload"], result["_images"])
             elif ((offered.owner == "memory" and action not in MEMORY_READ_ACTIONS)
                     or action in ("calendar.command", "role.growth.propose", "role.growth.revise",
                                   "relationship.memory.propose", "group.memory.remember", "group.memory.retract")):
@@ -1980,6 +2150,23 @@ class CoreReplyToolSession:
                 result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
                 return encode(result)
 
+        from .core_reply_steering import (
+            claim_steering_first_bubble,
+            mark_steering_side_effect_executed,
+        )
+        if not claim_steering_first_bubble(self.event):
+            result["delivered"] = False
+            result["delivery_mode"] = "auto_send"
+            result["aborted"] = True
+            result["abort_reason"] = "steering_aborted"
+            result["status_summary"] = "当前回复已中止（首字前实时补话打断），已取消图片自动发送。"
+            return encode(result)
+        mark_steering_side_effect_executed(
+            self.event,
+            f"auto_send:{action}",
+            side_effect=SideEffect.MESSAGE_DELIVERY,
+            effect="unknown",
+        )
         if "send_attempts" in self.state:
             self.state["send_attempts"] += 1
         try:
@@ -2063,7 +2250,14 @@ class CoreReplyToolSession:
                     else "当前手机操作通道暂不可用或设备离线，无法登记手机任务。"
                 ),
             }
+        from .core_reply_steering import mark_steering_side_effect_executed
         if action == PHONE_SCREEN_ACTION:
+            mark_steering_side_effect_executed(
+                self.event,
+                action,
+                side_effect=SideEffect.EXTERNAL_DEVICE,
+                effect="unknown",
+            )
             document = service.create_screen_read(context, arguments["question"], request_id=self.turn_id)
             if document["state"] != "active":
                 return {"state": document["state"], "effect": "none", "payload": document,
@@ -2074,6 +2268,12 @@ class CoreReplyToolSession:
         goal = arguments.get("goal")
         if not isinstance(goal, str) or not goal.strip():
             raise TaskError("invalid_tool_arguments", "a phone task needs a goal")
+        mark_steering_side_effect_executed(
+            self.event,
+            action,
+            side_effect=SideEffect.EXTERNAL_DEVICE,
+            effect="unknown",
+        )
         original = _field(self.prepared, "native_input")
         message = str(_field(original, "text", "")).strip().rstrip("。！!")
         resumed = arguments.get("resume_checkout") is True
@@ -2269,6 +2469,8 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         # preserved on a deterministic window-level allowlist.
         existing = [tool for tool in existing
                     if is_lean_preserved_host_tool(getattr(tool, "name", ""))]
+    from .core_reply_background_research import BACKGROUND_RESEARCH_HOST_TOOLS_STATE_KEY
+    state[BACKGROUND_RESEARCH_HOST_TOOLS_STATE_KEY] = tuple(existing)
     names = {tool.name for tool in existing}
     appended = [CoreReplyFunctionTool.bind_cached(session, item, image_values=image_values) for item in offered
                 if native_tool_name(item.spec.action) not in names]
@@ -2299,6 +2501,9 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         current = getattr(req, "system_prompt", "") or ""
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
+        if (any(tool._action == DELEGATE_RESEARCH_ACTION for tool in appended)
+                and SUBAGENT_TOOL_LINE not in req.system_prompt):
+            req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + SUBAGENT_TOOL_LINE).lstrip()
         if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
             use_settled = (
                 precomputed_group_pre_gate
@@ -2327,7 +2532,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         if any(item.spec.action == "qzone.post.publish" for item in offered):
             live_families.add("qzone")
         if any(item.spec.action == CAPABILITY_DISPATCH_ACTION for item in offered):
-            unfolded = session.catalog(include_gated_games=False, include_folded_capabilities=True)
+            unfolded = session.catalog(include_folded_capabilities=True)
             if any(item.owner == "authoring" for item in unfolded):
                 live_families.add("authoring")
             if any(item.owner == "diagnostics" for item in unfolded):
@@ -2665,10 +2870,14 @@ def inject_core_turn_notes(event, req):
         "group_multitarget",
     ):
         set_turn_context(req, name, str(notes.get(name) or ""))
+    from .core_reply_background_research import inject_background_research_wakeups
+    inject_background_research_wakeups(event, req)
 
 
 async def close_core_reply_tools(application):
     _clear_manifest_cache(application)
+    from .core_reply_background_research import close_core_background_research
+    await close_core_background_research(application)
     executor = getattr(application, "_core_reply_tool_executor", None)
     if executor is not None:
         await executor.close()
