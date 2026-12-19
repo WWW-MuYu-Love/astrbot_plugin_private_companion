@@ -52,10 +52,28 @@ def build_conversation_guidance(
     guidance: str = "",
     style_preset: str = "natural_feed",
     allow_photo_only: bool = False,
+    topic_auto_enabled: bool | None = None,
+    topic_require_confirmation: bool | None = None,
 ) -> str:
     """Assemble the live conversation QZone publish guidance with style rules and operator guidance."""
     preset = str(style_preset or "natural_feed").strip()
     parts = [CONVERSATION_GUIDANCE]
+    if topic_auto_enabled is not None and topic_require_confirmation is not None:
+        auto = topic_auto_enabled is True
+        confirm = topic_require_confirmation is True
+        if auto and not confirm:
+            state = (
+                "当前有效设置：允许模型自行发布＝开，主题必须人工确认＝关。"
+                "满足主题、场景、置信度与额度条件时可以直接调用 qzone.post.publish，"
+                "不要因为更早一轮的人工确认拦截或默认值就声称现在仍需人工确认。"
+            )
+        else:
+            state = (
+                f"当前有效设置：允许模型自行发布＝{'开' if auto else '关'}，"
+                f"主题必须人工确认＝{'开' if confirm else '关'}。"
+                "只有前者开且后者关时模型才能直接发布；当前组合下不要声称已经可以直接发布。"
+            )
+        parts.append("【QQ 空间发布确认状态】" + state)
     if preset == "classic_diary":
         style_note = (
             "【说说写法要求】按角色口吻自然记录这段真实日常（可写 60～140 字），"
@@ -88,10 +106,14 @@ def build_conversation_guidance(
 
 def _guidance_from_settings(settings: Mapping[str, object] | None) -> str:
     cfg = settings if isinstance(settings, Mapping) else {}
+    auto = cfg.get("topic_auto_enabled")
+    confirm = cfg.get("topic_require_confirmation")
     return build_conversation_guidance(
         guidance=str(cfg.get("topic_prompt_guidance") or ""),
         style_preset=str(cfg.get("life_publish_style_preset") or "natural_feed"),
         allow_photo_only=bool(cfg.get("life_publish_allow_photo_only", False)),
+        topic_auto_enabled=auto if type(auto) is bool else None,
+        topic_require_confirmation=confirm if type(confirm) is bool else None,
     )
 
 

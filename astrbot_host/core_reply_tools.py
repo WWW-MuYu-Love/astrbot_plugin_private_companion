@@ -2358,9 +2358,11 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
             if DIAGNOSTIC_INSTRUCTION not in req.system_prompt:
                 req.system_prompt += "\n\n" + DIAGNOSTIC_INSTRUCTION
         if "qzone" in prompt_families:
-            from companion_v2.qzone.topic_prompt import CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE
-            if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
-                req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
+            from companion_v2.qzone.topic_prompt import conversation_guidance_for_app
+            qzone_guidance = conversation_guidance_for_app(
+                application, session.context, application.tasks.now())
+            if "【QQ 空间发布：主题与场景目录】" not in req.system_prompt:
+                req.system_prompt += "\n\n" + qzone_guidance
     elif getattr(req, "func_tool", None) is not None:
         req.func_tool = build_fast_toolset(sorted(existing, key=lambda tool: tool.name))
     mounted_tools = getattr(getattr(req, "func_tool", None), "tools", ())
