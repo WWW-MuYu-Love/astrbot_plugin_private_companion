@@ -104,9 +104,10 @@ def qzone_capability_probe(application):
         publish_enabled = settings.get("publish_enabled") is True
         like_enabled = settings.get("like_enabled") is True
         comment_enabled = settings.get("comment_enabled") is True
+        topic_auto_enabled = settings.get("topic_auto_enabled") is True
+        topic_require_confirmation = settings.get("topic_require_confirmation") is not False
         topic_auto_publish_ready = bool(
-            settings.get("topic_auto_enabled") is True
-            and settings.get("topic_require_confirmation") is False
+            topic_auto_enabled and not topic_require_confirmation
         )
 
         transport_snap = _safe_transport_snapshot(transport, account_id=account_id)
@@ -218,8 +219,15 @@ def qzone_capability_probe(application):
             runtime_ready, device_online = True, True
             if target_action == PUBLISH_ACTION and not topic_auto_publish_ready:
                 remediation = (
-                    "QQ 空间通道与工具入口已就绪；当前开启了发布前人工确认，"
-                    "若希望角色在对话中直接发出说说，请开启主题自动发布并关闭人工确认。"
+                    "QQ 空间通道与工具入口已就绪；当前有效设置："
+                    f"允许模型自行发布＝{'开' if topic_auto_enabled else '关'}，"
+                    f"主题必须人工确认＝{'开' if topic_require_confirmation else '关'}。"
+                    "若希望角色在对话中直接发出说说，请开启前者并关闭后者。"
+                )
+            elif target_action == PUBLISH_ACTION:
+                remediation = (
+                    "QQ 空间宿主通道、配置消费者与模型工具入口均已就绪；"
+                    "当前有效设置：允许模型自行发布＝开，主题必须人工确认＝关。"
                 )
             else:
                 remediation = "QQ 空间宿主通道、配置消费者与模型工具入口均已就绪。"
@@ -241,6 +249,8 @@ def qzone_capability_probe(application):
                 "publish_enabled": publish_enabled,
                 "like_enabled": like_enabled,
                 "comment_enabled": comment_enabled,
+                "topic_auto_enabled": topic_auto_enabled,
+                "topic_require_confirmation": topic_require_confirmation,
                 "topic_auto_publish_ready": topic_auto_publish_ready,
                 "credential_source": transport_snap["source"],
                 "credential_state": transport_snap["state"],
