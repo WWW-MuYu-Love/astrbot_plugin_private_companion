@@ -573,6 +573,18 @@ _DEFERRED_TOOL_INVOKE_NAME = "astrbot_invoke_tool"
 
 def unwrap_deferred_tool_call(name, arguments):
     """Unwrap AstrBot or Companion deferred tool proxy calls into (target_name, target_args)."""
+    name, arguments = _unwrap_search_call(name, arguments)
+    # Folded diagnostics still need the original assistant call ID for replay.
+    # Dispatch authorization and target schema validation stay in session.call.
+    if name == native_tool_name(CAPABILITY_DISPATCH_ACTION) and isinstance(arguments, Mapping):
+        action = arguments.get("action")
+        inner = arguments.get("arguments", {})
+        if is_low_freq_private_capability(action) and isinstance(inner, Mapping):
+            return native_tool_name(action), dict(inner)
+    return name, arguments
+
+
+def _unwrap_search_call(name, arguments):
     if name not in (_DEFERRED_TOOL_INVOKE_NAME, TOOL_SEARCH_NAME):
         return name, arguments
     parsed_outer = arguments
@@ -1888,6 +1900,8 @@ class CoreReplyToolSession:
                     from .core_reply_image_delivery import observe_generated_image_publication
                     observe_generated_image_publication(self, arguments)
                 if action in IMAGE_ACTIONS:
+                    from .core_reply_followup_guard import mark_active_turn_heavy
+                    mark_active_turn_heavy(self.event, reason=action)
                     from .native_extensions.image_enrichment import image_enrichment_context
                     with image_enrichment_context(self.prepared, self.context, guided_action=guided_action):
                         result = await executor_for(self.application).execute(self, call_id, action, arguments)
@@ -2563,11 +2577,9 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
             if DIAGNOSTIC_INSTRUCTION not in req.system_prompt:
                 req.system_prompt += "\n\n" + DIAGNOSTIC_INSTRUCTION
         if "qzone" in prompt_families:
-            from companion_v2.qzone.topic_prompt import conversation_guidance_for_app
-            qzone_guidance = conversation_guidance_for_app(
-                application, session.context, application.tasks.now())
-            if "【QQ 空间发布：主题与场景目录】" not in req.system_prompt:
-                req.system_prompt += "\n\n" + qzone_guidance
+            from companion_v2.qzone.topic_prompt import CONVERSATION_GUIDANCE as QZONE_CONVERSATION_GUIDANCE
+            if QZONE_CONVERSATION_GUIDANCE not in req.system_prompt:
+                req.system_prompt += "\n\n" + QZONE_CONVERSATION_GUIDANCE
     elif getattr(req, "func_tool", None) is not None:
         req.func_tool = build_fast_toolset(sorted(existing, key=lambda tool: tool.name))
     mounted_tools = getattr(getattr(req, "func_tool", None), "tools", ())

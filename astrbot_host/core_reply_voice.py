@@ -52,7 +52,7 @@ from companion_v2.conversation.voice_markup import (
     strip_singing_provider_cue,
     visible_speech,
 )
-from .voice import VoiceAudioTooLargeError, singsing_config_origin
+from .voice import VoiceAudioTooLargeError, _http_status_code, _sanitize_tts_error_detail, singsing_config_origin
 
 
 from companion_v2.storage.tuning_config import active_tts_max_concurrency
@@ -349,6 +349,11 @@ def voice_turn_note(prepared, *, event=None):
             notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
         else:
             notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+        if active_policy.language != "zh" and active_policy.foreign_text_mode == "translation":
+            notes.append(
+                "每段外语先写语音标签，紧接一份完整中文译文，这份译文就是给对方看的回复。"
+                "同一意思只答一次，标签前不写中文草稿，译文后不再换称呼、缩写或改口复述。"
+            )
     if len(active_mt_slots) >= 2:
         allowed_ids = [f"slot{s.get('slot')}" for s in active_mt_slots if s.get("voice_allowed")]
         blocked_ids = [f"slot{s.get('slot')}" for s in active_mt_slots if not s.get("voice_allowed")]
@@ -1033,6 +1038,48 @@ def _build_stereo_file_component(file_value: str, audio_data: Mapping, chunk: st
         return Record(file=file_value, text=chunk)
 
 
+def _format_tts_failure_summary(failure_report: Mapping[str, Any] | None) -> str:
+    """Build a concise redacted summary from NativeVoiceReply.render failure_report."""
+    if not isinstance(failure_report, Mapping) or not failure_report:
+        return ""
+    parts: list[str] = []
+    http_status = failure_report.get("http_status")
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        parts.append(f"HTTP {http_status}")
+    err_type = str(failure_report.get("error_type") or "").strip()
+    if err_type:
+        parts.append(err_type)
+    provider = str(failure_report.get("provider_id") or "").strip()
+    if provider:
+        parts.append(f"provider={provider}")
+    detail = _sanitize_tts_error_detail(str(failure_report.get("detail") or ""), max_len=120)
+    if detail:
+        parts.append(detail)
+    return "; ".join(parts)
+
+
+def _format_tts_error_reason(error: BaseException) -> str:
+    """Return a concise redacted error summary preserving HTTP status / upstream cause."""
+    attached = getattr(error, "_tts_failure_report", None)
+    if isinstance(attached, Mapping) and attached:
+        summary = _format_tts_failure_summary(attached)
+        if summary:
+            return summary
+    parts: list[str] = []
+    http_status = _http_status_code(error)
+    if http_status is not None:
+        parts.append(f"HTTP {http_status}")
+    err_name = type(error).__name__
+    detail = _sanitize_tts_error_detail(error, max_len=140)
+    if detail:
+        if parts:
+            return f"{parts[0]} ({err_name}: {detail})"
+        return f"{err_name}: {detail}"
+    if parts:
+        return f"{parts[0]} ({err_name})"
+    return err_name
+
+
 async def _render_chunk(
     event,
     context,
@@ -1053,6 +1100,9 @@ async def _render_chunk(
         "provider_id": policy.provider_for_language(kind, language=language),
         "timeout_seconds": policy.timeout_seconds,
     }
+    failure_report: dict[str, Any] = {}
+    if _callable_accepts_kwarg(renderer, "failure_report"):
+        render_options["failure_report"] = failure_report
     turn_instructions = _stored_turn_instructions(event)
     if turn_instructions:
         render_options["instructions"] = turn_instructions
@@ -1105,7 +1155,11 @@ async def _render_chunk(
     audio_data = audio.get("data") if isinstance(audio, dict) and audio_type in {"record", "file"} else None
     file_value = audio_data.get("file") if isinstance(audio_data, dict) else None
     if not isinstance(file_value, str) or not file_value.startswith("base64://"):
-        raise ValueError("tts_audio_unavailable")
+        summary = _format_tts_failure_summary(failure_report)
+        err = ValueError(f"tts_audio_unavailable: {summary}" if summary else "tts_audio_unavailable")
+        if failure_report:
+            err._tts_failure_report = dict(failure_report)  # type: ignore[attr-defined]
+        raise err
     if audio_type == "file":
         record = _build_stereo_file_component(file_value, audio_data, chunk)
     else:
@@ -1168,7 +1222,7 @@ async def _render_chunk_with_retry(
                 return records, language
         if (allow_transient_retry
                 and not isinstance(first_error, VoiceAudioTooLargeError)
-                and not (isinstance(first_error, ValueError) and str(first_error) == "tts_audio_unavailable")):
+                and not (isinstance(first_error, ValueError) and str(first_error).startswith("tts_audio_unavailable"))):
             backoff = max(0.0, float(retry_backoff_seconds))
             if backoff > 0:
                 await asyncio.sleep(backoff)
@@ -1233,15 +1287,20 @@ async def iter_synthesized_chunks_ordered(
             except Exception as error:
                 errors.append(error)
                 logger.warning(
-                    "[CompanionV2] 渐进式流式语音分块合成失败 chunk=%d/%d error_type=%s",
-                    idx + 1, total_chunks, type(error).__name__,
+                    "[CompanionV2] 渐进式流式语音分块合成失败 chunk=%d/%d error_type=%s reason=%s",
+                    idx + 1, total_chunks, type(error).__name__, _format_tts_error_reason(error),
                 )
                 continue
             if chunk_records:
                 succeeded += 1
                 yield idx, total_chunks, chunk_records, language
             else:
-                errors.append(ValueError("tts_audio_empty"))
+                empty_err = ValueError(f"tts_audio_empty (chunk={idx + 1}/{total_chunks})")
+                errors.append(empty_err)
+                logger.warning(
+                    "[CompanionV2] 渐进式流式语音分块返回空音频 chunk=%d/%d reason=%s",
+                    idx + 1, total_chunks, _format_tts_error_reason(empty_err),
+                )
     finally:
         unfinished = [t for t in tasks if not t.done()]
         for task in unfinished:
@@ -1254,18 +1313,21 @@ async def iter_synthesized_chunks_ordered(
                     task.exception()
                 except Exception:
                     pass
+        error_details = [_format_tts_error_reason(error) for error in errors]
         if isinstance(report, dict):
             report.update(
                 total=total_chunks,
                 succeeded=succeeded,
                 failed=len(errors),
                 errors=[type(error).__name__ for error in errors],
+                error_details=error_details,
             )
         if errors and succeeded > 0:
             logger.warning(
-                "[CompanionV2] 多块流式语音部分失败，已按序交付成功分块 succeeded=%d/%d failed=%d errors=%s",
+                "[CompanionV2] 多块流式语音部分失败，已按序交付成功分块 succeeded=%d/%d failed=%d errors=%s details=%s",
                 succeeded, total_chunks, len(errors),
                 ",".join(type(error).__name__ for error in errors),
+                "; ".join(error_details),
             )
 
 
@@ -1893,14 +1955,18 @@ async def stream_deferred_whole_voice(
                 plan.core.pop("_voice_reply_pending_claim", None)
         raise
     except Exception as error:
+        reason = _format_tts_error_reason(error)
         chunk_report["error"] = type(error).__name__
+        chunk_report["error_details"] = [reason]
         chunk_report["failed"] = max(1, int(chunk_report.get("failed", 0)))
         plan.note["state"] = "synthesis_failed"
         plan.note["error_type"] = type(error).__name__
+        plan.note["error_reason"] = reason
         logger.warning(
-            "[CompanionV2] 核心回复渐进式整轮 TTS 异常 event_ref=%s error_type=%s",
+            "[CompanionV2] 核心回复渐进式整轮 TTS 异常 event_ref=%s error_type=%s reason=%s",
             prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
             type(error).__name__,
+            reason,
         )
         if not yielded_any and plan.claim is not None:
             plan.delivery.release(plan.claim, plan.claim["part_id"])
@@ -1912,11 +1978,15 @@ async def stream_deferred_whole_voice(
     if failed_chunks:
         plan.note["failed_chunks"] = failed_chunks
     if not yielded_any:
+        reasons = "; ".join(chunk_report.get("error_details") or ()) or "-"
         plan.note["state"] = "synthesis_failed"
+        if reasons != "-":
+            plan.note["error_reason"] = reasons
         logger.warning(
-            "[CompanionV2] 核心回复渐进式整轮 TTS 未产出有效语音 event_ref=%s failed_chunks=%s",
+            "[CompanionV2] 核心回复渐进式整轮 TTS 未产出有效语音 event_ref=%s failed_chunks=%s reasons=%s",
             prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
             failed_chunks,
+            reasons,
         )
         if plan.claim is not None:
             plan.delivery.release(plan.claim, plan.claim["part_id"])
@@ -2002,12 +2072,14 @@ async def _synthesize_chunks(
         records.extend(chunk_records)
         last_language = language
 
+    error_details = [_format_tts_error_reason(error) for error in errors]
     if isinstance(report, dict):
         report.update(
             total=len(chunks),
             succeeded=len(chunks) - len(errors),
             failed=len(errors),
             errors=[type(error).__name__ for error in errors],
+            error_details=error_details,
         )
     if not records:
         if errors:
@@ -2015,9 +2087,10 @@ async def _synthesize_chunks(
         return [], last_language
     if errors:
         logger.warning(
-            "[CompanionV2] 多块语音合成部分失败，已交付成功分块 succeeded=%d/%d failed=%d errors=%s",
+            "[CompanionV2] 多块语音合成部分失败，已交付成功分块 succeeded=%d/%d failed=%d errors=%s details=%s",
             len(chunks) - len(errors), len(chunks), len(errors),
             ",".join(type(error).__name__ for error in errors),
+            "; ".join(error_details),
         )
     return records, last_language
 
@@ -2391,10 +2464,12 @@ async def prepare_core_reply_voice_message(
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            reason = _format_tts_error_reason(error)
             note["state"] = "synthesis_failed"
             note["error_type"] = type(error).__name__
-            logger.warning("[CompanionV2] 核心回复 TTS 降级为文字 event_ref=%s error_type=%s",
-                           prepared.get("event_ref", "unknown"), type(error).__name__)
+            note["error_reason"] = reason
+            logger.warning("[CompanionV2] 核心回复 TTS 降级为文字 event_ref=%s error_type=%s reason=%s",
+                           prepared.get("event_ref", "unknown"), type(error).__name__, reason)
             return cleaned_message
         note["state"] = "ready"
         failed_chunks = int((plan.get("report") or {}).get("failed", 0))
@@ -2505,6 +2580,12 @@ async def prepare_core_reply_voice_message(
         singing=singing,
         core=core,
     )
+    if (
+        not delivery_gate.allow
+        and delivery_gate.reason == "short_reply_below_min_speech_chars"
+        and resolve_voice_intent_tier(prepared, speech=speech, singing=singing) is VoiceIntentTier.EXPLICIT
+    ):
+        delivery_gate = replace(delivery_gate, allow=True, reason="explicit_voice_exempt_from_min_chars")
     if not delivery_gate.allow:
         note["state"] = "multimodal_gate_suppressed"
         note["gate_reason"] = delivery_gate.reason
@@ -2577,10 +2658,12 @@ async def prepare_core_reply_voice_message(
             delivery.release(claim, claim["part_id"])
         raise
     except Exception as error:
+        reason = _format_tts_error_reason(error)
         note["state"] = "synthesis_failed"
         note["error_type"] = type(error).__name__
-        logger.warning("[CompanionV2] 核心回复 TTS 降级为文字 event_ref=%s error_type=%s",
-                       prepared.get("event_ref", "unknown"), type(error).__name__)
+        note["error_reason"] = reason
+        logger.warning("[CompanionV2] 核心回复 TTS 降级为文字 event_ref=%s error_type=%s reason=%s",
+                       prepared.get("event_ref", "unknown"), type(error).__name__, reason)
         if claim is not None:
             delivery.release(claim, claim["part_id"])
         return cleaned_message
@@ -2588,9 +2671,12 @@ async def prepare_core_reply_voice_message(
     if failed_chunks:
         note["failed_chunks"] = failed_chunks
     if not records or (preflight and failed_chunks):
+        reasons = "; ".join(chunk_report.get("error_details") or ()) or "-"
         note["state"] = "synthesis_failed"
-        logger.warning("[CompanionV2] 核心回复 TTS 未产出有效语音，降级为文字 event_ref=%s failed_chunks=%s",
-                       prepared.get("event_ref", "unknown"), failed_chunks)
+        if reasons != "-":
+            note["error_reason"] = reasons
+        logger.warning("[CompanionV2] 核心回复 TTS 未产出有效语音，降级为文字 event_ref=%s failed_chunks=%s reasons=%s",
+                       prepared.get("event_ref", "unknown"), failed_chunks, reasons)
         if claim is not None:
             delivery.release(claim, claim["part_id"])
         return cleaned_message
@@ -2798,6 +2884,14 @@ async def synthesize_deferred_whole_voice(
         authored_spans=bool(spans),
         slot_context=slot_context,
     )
+    if (
+        not delivery_gate.allow
+        and delivery_gate.reason == "short_reply_below_min_speech_chars"
+        and resolve_voice_intent_tier(
+            prepared, speech=speech, spans=spans, singing=effective_singing, slot_context=slot_context,
+        ) is VoiceIntentTier.EXPLICIT
+    ):
+        delivery_gate = replace(delivery_gate, allow=True, reason="explicit_voice_exempt_from_min_chars")
     if not delivery_gate.allow:
         note["state"] = "multimodal_gate_suppressed"
         note["gate_reason"] = delivery_gate.reason
@@ -2843,10 +2937,12 @@ async def synthesize_deferred_whole_voice(
             delivery.release(claim, claim["part_id"])
         raise
     except Exception as error:
+        reason = _format_tts_error_reason(error)
         note["state"] = "synthesis_failed"
         note["error_type"] = type(error).__name__
-        logger.warning("[CompanionV2] 核心回复异步整轮 TTS 跳过 event_ref=%s error_type=%s",
-                       prepared.get("event_ref", "unknown"), type(error).__name__)
+        note["error_reason"] = reason
+        logger.warning("[CompanionV2] 核心回复异步整轮 TTS 跳过 event_ref=%s error_type=%s reason=%s",
+                       prepared.get("event_ref", "unknown"), type(error).__name__, reason)
         if claim is not None:
             delivery.release(claim, claim["part_id"])
         return None
@@ -2855,11 +2951,15 @@ async def synthesize_deferred_whole_voice(
     if failed_chunks:
         note["failed_chunks"] = failed_chunks
     if not records:
+        reasons = "; ".join(chunk_report.get("error_details") or ()) or "-"
         note["state"] = "synthesis_failed"
+        if reasons != "-":
+            note["error_reason"] = reasons
         logger.warning(
-            "[CompanionV2] 核心回复异步整轮 TTS 未产出有效语音 event_ref=%s failed_chunks=%s",
+            "[CompanionV2] 核心回复异步整轮 TTS 未产出有效语音 event_ref=%s failed_chunks=%s reasons=%s",
             prepared.get("event_ref", "unknown"),
             failed_chunks,
+            reasons,
         )
         if claim is not None:
             delivery.release(claim, claim["part_id"])

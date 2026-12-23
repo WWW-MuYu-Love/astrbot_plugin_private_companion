@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import aclosing
+import inspect
 import logging
 from pathlib import Path
 import re
@@ -25,6 +26,60 @@ def is_core_tool_batch_active(event) -> bool:
     getter = getattr(event, "get_extra", None)
     state = getter(CORE_TOOL_DISPATCH_EXTRA) if callable(getter) else None
     return isinstance(state, dict) and bool(state.get("batch_active"))
+
+
+def has_core_tool_round_started(event) -> bool:
+    """Return True once *event* has entered or completed at least one native tool-call round."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_TOOL_DISPATCH_EXTRA) if callable(getter) else None
+    if not isinstance(state, dict):
+        return False
+    if state.get("batch_active"):
+        return True
+    try:
+        return int(state.get("tool_rounds_started", 0) or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def core_tool_round_names(event) -> tuple[str, ...]:
+    """Return tool names recorded across started tool-call rounds on *event*."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_TOOL_DISPATCH_EXTRA) if callable(getter) else None
+    if not isinstance(state, dict):
+        return ()
+    raw = state.get("tool_round_names")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(name) for name in raw if isinstance(name, str) and name)
+
+
+def _extract_round_tool_names(response) -> tuple[str, ...]:
+    """Extract resolved tool names from a tool-calling LLM response."""
+    raw_names = getattr(response, "tools_call_name", None) or ()
+    raw_args = list(getattr(response, "tools_call_args", None) or ())
+    if not raw_names:
+        return ()
+    try:
+        from .core_reply_tools import unwrap_deferred_tool_call
+    except Exception:
+        unwrap_deferred_tool_call = None
+    resolved: list[str] = []
+    for idx, name in enumerate(raw_names):
+        if not isinstance(name, str) or not name.strip():
+            continue
+        cleaned = name.strip()
+        if callable(unwrap_deferred_tool_call):
+            arg_item = raw_args[idx] if idx < len(raw_args) else None
+            try:
+                unwrapped, _ = unwrap_deferred_tool_call(cleaned, arg_item)
+                if isinstance(unwrapped, str) and unwrapped.strip():
+                    cleaned = unwrapped.strip()
+            except Exception:
+                pass
+        if cleaned not in resolved:
+            resolved.append(cleaned)
+    return tuple(resolved)
 
 
 def active_core_runner(event, run_context):
@@ -122,6 +177,16 @@ def restore_core_tool_dispatch(event, run_context=None):
     runner = state["runner"]
     if "budget_max" in state:
         runner._step_budget_max = state["budget_max"]
+    saved_providers = state.pop("_saved_fast_path_providers", None)
+    if isinstance(saved_providers, dict):
+        for attr_name, (had_attr, old_val) in saved_providers.items():
+            try:
+                if had_attr:
+                    setattr(runner, attr_name, old_val)
+                elif hasattr(runner, attr_name):
+                    delattr(runner, attr_name)
+            except Exception:
+                pass
     for name, (had_local, old_local, wrapper) in state["methods"].items():
         try:
             if getattr(runner, name, None) is wrapper:
@@ -153,11 +218,89 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
         return None
     state = {"runner": runner, "run_context": run_context, "methods": {}, "finished": [],
              "on_failure": on_failure,
-             "restored": False, "batch_active": False, "silent_pending": False,
+             "restored": False, "batch_active": False, "tool_rounds_started": 0,
+             "tool_round_names": [], "silent_pending": False,
              "deferred_append_follow_ups": False, "batch_seen_images": None}
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
     original_append_follow_ups = getattr(runner, "_append_pending_follow_ups", None)
     original_prepare_tool_result = getattr(runner, "prepare_tool_result", None)
+    original_model_arguments = getattr(runner, "_model_arguments", None)
+
+    core_ctx = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    fast_path_meta = core_ctx.get("_group_banter_fast_path") if isinstance(core_ctx, dict) else None
+    fast_path_active = isinstance(fast_path_meta, dict) and fast_path_meta.get("active") is True
+    fast_thinking_mode = (
+        str(fast_path_meta.get("thinking_mode") or "inherit").strip().lower()
+        if fast_path_active
+        else "inherit"
+    )
+    fast_provider_id = (
+        str(fast_path_meta.get("provider_id") or "").strip()
+        if fast_path_active
+        else ""
+    )
+    # Mode 1 (same flagship model, provider_id=="") preserves tools & KV prefix verbatim;
+    # Mode 2 (independent fast provider) enforces true 0-tool wire arguments.
+    fast_zero_tool = bool(
+        fast_path_active
+        and (
+            fast_path_meta.get("zero_tool_wire") is True
+            if "zero_tool_wire" in fast_path_meta
+            else bool(fast_provider_id)
+        )
+    )
+
+    def _provider_accepts_reasoning_effort(provider_obj) -> bool:
+        for fn_name in ("text_chat_stream", "text_chat"):
+            fn = getattr(provider_obj, fn_name, None)
+            if not callable(fn):
+                continue
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                continue
+            for param in sig.parameters.values():
+                if param.kind is inspect.Parameter.VAR_KEYWORD or param.name == "reasoning_effort":
+                    return True
+        return False
+
+    fast_provider_switched = None
+    if fast_zero_tool and fast_provider_id:
+        from .live_provider_catalog import get_live_provider
+
+        fast_provider_switched = get_live_provider(core_ctx.get("_native_context"), fast_provider_id, kind="text")
+
+    def project_banter_arguments(active_provider, payload, *, include_model):
+        if fast_path_active and isinstance(payload, dict):
+            if fast_zero_tool:
+                payload["func_tool"] = None
+            if fast_provider_switched is not None and active_provider is fast_provider_switched:
+                if include_model:
+                    get_model = getattr(fast_provider_switched, "get_model", None)
+                    try:
+                        target_model = get_model() if callable(get_model) else None
+                    except Exception:
+                        target_model = None
+                    if isinstance(target_model, str) and target_model.strip():
+                        payload["model"] = target_model.strip()
+                    else:
+                        payload.pop("model", None)
+                else:
+                    payload.pop("model", None)
+            if (
+                fast_thinking_mode in {"low", "minimal", "off"}
+                and _provider_accepts_reasoning_effort(active_provider)
+            ):
+                # OpenAI-compatible & Ollama endpoints expect "none" rather than "off";
+                # Gemini accepts both "OFF" and "NONE" natively.
+                wire_effort = "none" if fast_thinking_mode == "off" else fast_thinking_mode
+                payload["reasoning_effort"] = wire_effort
+        return payload
+
+    def wrapped_model_arguments(active_provider, func_tool, *, include_model=True):
+        effective_tools = None if fast_zero_tool else func_tool
+        payload = original_model_arguments(active_provider, effective_tools, include_model=include_model)
+        return project_banter_arguments(active_provider, payload, include_model=include_model)
 
     def consume_follow_up():
         # A later tool in this batch can still choose to listen. Do not mark new
@@ -222,7 +365,18 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
             logger.warning("[CompanionV2] 核心工具调用绑定暂不可用 error_type=%s", type(error).__name__)
         blocks = None
         seen_images = set()
+        round_tool_names = _extract_round_tool_names(response)
         state["batch_active"] = True
+        state["tool_rounds_started"] = int(state.get("tool_rounds_started", 0) or 0) + 1
+        recorded_names = state.setdefault("tool_round_names", [])
+        for tool_name in round_tool_names:
+            if tool_name not in recorded_names:
+                recorded_names.append(tool_name)
+        try:
+            from .core_reply_steering import mark_steering_tool_round_started
+            mark_steering_tool_round_started(event, tool_names=round_tool_names)
+        except Exception:
+            pass
         state["batch_seen_images"] = seen_images
         state["deferred_append_follow_ups"] = False
         try:
@@ -376,6 +530,15 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
 
     event.set_extra(CORE_TOOL_DISPATCH_EXTRA, state)
     try:
+        if fast_provider_switched is not None and fast_provider_switched is not getattr(runner, "provider", None):
+            saved_providers = {}
+            state["_saved_fast_path_providers"] = saved_providers
+            for attr_name in ("provider", "_configured_provider"):
+                if attr_name == "_configured_provider" and not hasattr(runner, attr_name):
+                    continue
+                had_attr = attr_name in getattr(runner, "__dict__", {})
+                saved_providers[attr_name] = (had_attr, getattr(runner, attr_name, None))
+                setattr(runner, attr_name, fast_provider_switched)
         wrappers = [("_handle_function_tools", bound_tools), ("step", observed_step)]
         if callable(original_fallback):
             wrappers.append(("_iter_llm_responses_with_fallback", observed_fallback))
@@ -385,6 +548,10 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
             wrappers.append(("_append_pending_follow_ups", append_pending_follow_ups))
         if callable(original_prepare_tool_result):
             wrappers.append(("prepare_tool_result", prepared_tool_result))
+        if fast_path_active and callable(original_model_arguments):
+            wrappers.append(("_model_arguments", wrapped_model_arguments))
+        elif fast_path_active:
+            state["project_banter_arguments"] = project_banter_arguments
         for name, wrapper in wrappers:
             local = getattr(runner, "__dict__", {})
             state["methods"][name] = (name in local, local.get(name), wrapper)

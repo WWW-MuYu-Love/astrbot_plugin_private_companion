@@ -874,6 +874,12 @@
         "type": "int",
         "default": 0
       },
+      "min_speech_chars": {
+        "description": "极短纯文字免配音字数阈值",
+        "type": "int",
+        "default": 0,
+        "hint": "默认 0（关闭，始终按语音规则配音）。设为大于 0（如 6）时，日常闲聊中清洗后有效字数少于该阈值的极短回复将跳过配音、直接纯文字秒回；明确求语音、唱歌或 ASMR 哄睡不受此限制。"
+      },
       "max_speech_chars": {
         "description": "单段最长朗读字符",
         "type": "int",
@@ -1434,21 +1440,97 @@
       },
       "kv_history_compaction_enabled": {
         "description": "启用已完成历史轮次阶梯批量压缩",
-        "hint": "默认关闭。开启后仅按完整会话轮次对已完成历史执行 20% 阶梯批量压缩，将较早摘录作为对话材料呈现并保护前缀缓存与工具调用配对，不改动当前进行中轮次与已落库历史。",
+        "hint": "默认关闭（也可直接通过下方私聊/群聊独立开关分别开启）。开启后仅在出站视图按完整会话轮次整理较早历史，默认按当前模型上下文上限自动触发（如 1M 模型不提前人为截断），不改动当前进行中轮次与已落库历史。",
         "type": "bool",
         "default": false
       },
+      "kv_history_compaction_private_enabled": {
+        "description": "私聊独立启用历史对话压缩",
+        "hint": "默认关闭。可单独为私聊开启，不影响群聊开关；默认按当前模型上下文上限自动触发，保留长时私聊深度沉浸感。",
+        "type": "bool",
+        "default": false
+      },
+      "kv_history_compaction_group_enabled": {
+        "description": "群聊独立启用历史对话压缩",
+        "hint": "默认关闭。可单独为群聊开启，不影响私聊体验；默认按当前模型上下文上限自动触发，也可按需自设群聊上限保持轻盈。",
+        "type": "bool",
+        "default": false
+      },
+      "kv_history_compaction_mode": {
+        "description": "历史对话压缩模式",
+        "hint": "默认 warm_llm：在主回复完成后后台异步复用热前缀 KV 缓存生成六维中文陪伴摘要（氛围情绪/话题/人物背景/进展/未完/约定），不阻塞回复并在下一轮无感切换；选择 extractive 则使用零额外调用的本地原文摘录。",
+        "type": "string",
+        "options": [
+          "warm_llm",
+          "extractive"
+        ],
+        "default": "warm_llm"
+      },
+      "kv_history_compaction_trigger_ratio": {
+        "description": "按模型上下文上限自动触发压缩比例",
+        "hint": "默认 0.75（默认按当前模型上下文上限自动触发，如 1M 模型约 750K tokens、128K 模型约 96K tokens 才触发，不提前人为截断，同时早于宿主阻塞压缩保护落库历史）。",
+        "type": "float",
+        "default": 0.75,
+        "min": 0.3,
+        "max": 0.95
+      },
+      "kv_history_compaction_private_max_messages": {
+        "description": "私聊手动消息数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；设为大于 0 的整数时，私聊已完成消息数达到该值也会触发压缩。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2000
+      },
+      "kv_history_compaction_private_max_chars": {
+        "description": "私聊手动字符数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；设为大于 0 的整数时，私聊已完成字符数达到该值也会触发压缩。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 4000000
+      },
+      "kv_history_compaction_group_max_messages": {
+        "description": "群聊手动消息数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；若希望群聊更轻量省流量，可按需自设（例如 60）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2000
+      },
+      "kv_history_compaction_group_max_chars": {
+        "description": "群聊手动字符数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；若希望群聊更轻量省流量，可按需自设（例如 36000）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 4000000
+      },
+      "kv_history_compaction_provider_id": {
+        "description": "历史压缩专用模型 Provider ID（留空复用主模型）",
+        "hint": "默认留空：自动复用当前主回复模型，直接命中 95%+ 热前缀 KV 缓存；仅当你希望指定独立低价模型生成摘要时填写 AstrBot Provider ID。",
+        "type": "string",
+        "default": ""
+      },
+      "kv_history_compaction_timeout_seconds": {
+        "description": "后台热前缀摘要超时秒数",
+        "hint": "仅在 warm_llm 模式下生效（默认 45 秒）。超时会静默保留当前对话原样，绝不阻塞或中断正常聊天回复。",
+        "type": "float",
+        "default": 45.0,
+        "min": 5.0,
+        "max": 180.0
+      },
       "kv_history_compaction_max_messages": {
-        "description": "历史阶梯压缩触发消息数上限",
-        "hint": "仅在启用历史轮次阶梯批量压缩时生效。已完成历史消息数达到该阈值时触发单次批量压缩。",
+        "description": "摘录/兜底模式触发消息数上限",
+        "hint": "仅在 extractive 摘录模式（或无在线模型兜底）下生效。warm_llm 模式默认按当前模型上下文上限自动触发，不受此旧值限制。",
         "type": "int",
         "default": 40,
         "min": 2,
         "max": 500
       },
       "kv_history_compaction_max_chars": {
-        "description": "历史阶梯压缩触发字符数上限",
-        "hint": "仅在启用历史轮次阶梯批量压缩时生效。已完成历史总字符数达到该阈值时触发单次批量压缩。",
+        "description": "摘录/兜底模式触发字符数上限",
+        "hint": "仅在 extractive 摘录模式（或无在线模型兜底）下生效。warm_llm 模式默认按当前模型上下文上限自动触发，不受此旧值限制。",
         "type": "int",
         "default": 24000,
         "min": 500,
@@ -1456,7 +1538,7 @@
       },
       "kv_history_compaction_step_ratio": {
         "description": "历史阶梯压缩保留比例",
-        "hint": "仅在启用历史轮次阶梯批量压缩时生效。触发压缩后保留最近已完成历史的比例（默认 0.2，即 20% 阶梯保留），且完整保留工具调用配对。",
+        "hint": "仅在启用历史轮次压缩时生效。触发压缩后保留最近已完成历史的比例（默认 0.2，即 20% 阶梯保留），且完整保留工具调用配对。",
         "type": "float",
         "default": 0.2,
         "min": 0.05,
@@ -1546,15 +1628,86 @@
           "群友表情复用"
         ]
       },
+      "post_reply_sticker_aesthetic_gate_enabled": {
+        "description": "群聊借用表情美学门禁",
+        "hint": "默认开启。开启后在群聊顺手借用群友表情包前，自动按当前角色已有表情库的向量美学质心与语境契合度把关，过滤画风违和或未经语义核验的突兀梗图，零硬编码词表、零额外模型调用。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "表情美学门禁",
+          "审美门禁",
+          "防发违和表情",
+          "画风过滤",
+          "aesthetic_gate"
+        ]
+      },
+      "post_reply_sticker_aesthetic_min_alignment": {
+        "description": "借用表情美学契合下限",
+        "hint": "默认 0.32（0.0–1.0）。借用群友表情包与角色自有表情美学质心及当前语境的向量余弦契合度低于该值时自动拦截，避免破坏角色人设画风。",
+        "type": "float",
+        "default": 0.32,
+        "min": 0.0,
+        "max": 1.0
+      },
       "group_tool_discovery_enabled": {
         "description": "启用群聊 KV 缓存安全延迟工具检索",
         "hint": "默认关闭。开启后在群聊仅静态展开高频核心工具与 companion_tool_search，显著压降工具 Schema 体积且保持 tools_hash 跨轮 100% 恒定。",
         "type": "bool",
         "default": false
       },
+      "group_banter_fast_path_enabled": {
+        "description": "启用群聊轻快纯聊通道",
+        "hint": "默认关闭。开启后仅对 Laya 判定为轻松闲聊/玩梗、且完全无需查记忆、无需工具、非负面情绪的群聊轮次生效：留空沿用主模型时只调整思考强度，保留原有提示词和工具；指定独立快模型时自动切入只读出站零工具极简纯聊通道。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "群聊轻快纯聊通道",
+          "群聊快通道",
+          "纯聊通道",
+          "轻快群聊",
+          "fast_path"
+        ]
+      },
+      "group_banter_fast_path_provider_id": {
+        "description": "群聊纯聊通道独立模型（留空沿用主模型）",
+        "hint": "留空（默认，推荐）沿用当前主模型，只调整思考强度，保留原有提示词和工具；填写独立轻量提供商 ID 时自动切换为零工具只读投影极简纯聊模式。",
+        "type": "string",
+        "default": "",
+        "search_aliases": [
+          "纯聊通道模型",
+          "群聊轻快模型",
+          "双脑分流模型"
+        ]
+      },
+      "group_banter_fast_path_thinking_mode": {
+        "description": "群聊纯聊通道思考强度档位",
+        "hint": "控制群聊轻快纯聊通道的推理深度：inherit（沿用模型默认）、low（低思考，推荐）、minimal（极简思考）、off（关闭思考）。",
+        "type": "string",
+        "options": [
+          "inherit",
+          "low",
+          "minimal",
+          "off"
+        ],
+        "default": "inherit",
+        "search_aliases": [
+          "纯聊思考档位",
+          "低思考群聊",
+          "群聊关闭思考",
+          "reasoning_effort"
+        ]
+      },
+      "group_banter_fast_path_max_turns": {
+        "description": "群聊纯聊通道保留对话轮数",
+        "hint": "默认 30（12–60）。仅在指定独立快模型进入零工具纯聊模式时生效：在只读出站投影中过滤旧工具调用碎片并保留最近指定条数的纯对话消息与较早摘要，绝不改动持久化聊天记录。",
+        "type": "int",
+        "default": 30,
+        "min": 12,
+        "max": 60
+      },
       "pre_first_token_steering_enabled": {
         "description": "首字发出前实时补话打断",
-        "hint": "默认开启。角色还在思考、尚未发出第 1 条可见气泡且未执行不可逆副作用工具时，若当前对话者或群内显式 @ 补发新消息，自动取消在途旧请求并将新补充无缝合并重跑一次（单轮最多打断 1 次防活锁）；一旦首泡开始发送或已执行发图/发消息/戳一戳/写日历等副作用工具则绝不打断，顺延为下一轮自然补充。",
+        "hint": "默认开启。角色还在思考时，同一位发言人的补充消息会合并到原问题，每轮最多重试一次。开始发送第 1 条可见气泡或调用工具后，补充消息顺延处理，避免中断检索或重复执行发图等副作用工具。",
         "type": "bool",
         "default": true,
         "search_aliases": [
