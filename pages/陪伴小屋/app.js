@@ -562,6 +562,8 @@ function onMaintenanceViewChange(view){
   const href=navHref('manage','maintenance',maintenancePane);
   try{if(location.hash!==href)history.pushState(null,'',href);}catch{}
   $('#shellNav [data-shell-section="maintenance"]')?.setAttribute('aria-pressed','true');
+  const kvCompactionHost=$('#kvCompactionWorkspace');
+  if(kvCompactionHost)kvCompactionHost.hidden=view!=='cache';
 }
 function scrollToPageAnchor(id){
   if($$('[data-expression-panel]').some(panel=>panel.dataset.expressionPanel===id)){
@@ -2200,9 +2202,10 @@ function mountPanelWorkspaces(){
   const pokePolicyHost=$('#pokePolicyWorkspace');
   const forwardIntakeHost=$('#forwardIntakeWorkspace');
   const groupToolBudgetHost=$('#groupToolBudgetWorkspace');
-  guarded('语音默认值、戳一戳、合并转发上限与群聊工具步数上限',()=>voiceDefaultsHost||pokePolicyHost||forwardIntakeHost||groupToolBudgetHost
+  const kvCompactionHost=$('#kvCompactionWorkspace');
+  guarded('语音默认值、戳一戳、合并转发上限、群聊工具步数与热缓存压缩',()=>voiceDefaultsHost||pokePolicyHost||forwardIntakeHost||groupToolBudgetHost||kvCompactionHost
     ?window.CompanionHostOptionsPage?.mount({voiceRoot:voiceDefaultsHost,pokeRoot:pokePolicyHost,
-      forwardRoot:forwardIntakeHost,groupToolBudgetRoot:groupToolBudgetHost,
+      forwardRoot:forwardIntakeHost,groupToolBudgetRoot:groupToolBudgetHost,kvCompactionRoot:kvCompactionHost,
       onStatus:status=>window.CompanionUnderstandingPage?.updateHostOptions?.(status)})
     :window.CompanionHostOptionsPage?.unmount());
   const understandingRoot=$('#understandingPage');
@@ -4243,6 +4246,17 @@ function qzoneApplyStatus(data){
   qzoneState.status=data;
   qzoneState.phase='ready';
   qzoneState.loadedAt=Date.now();
+  const batch=data.runtime?.auto_feed;
+  const previous=qzoneState.feeds.friends;
+  const scannedAt=Date.parse(batch?.at);
+  const canShow=qzoneUsable(data)&&qzoneGate('feed').ok&&qzoneSettings().auto_feed_enabled
+    &&!batch?.error&&Number.isFinite(scannedAt)&&Array.isArray(batch?.items);
+  if(previous?.automatic&&!canShow){
+    delete qzoneState.feeds.friends;
+  }else if(canShow&&(!previous||scannedAt>previous.scannedAt)&&qzoneState.replyFor<0){
+    qzoneState.feeds.friends={scope:'friends',automatic:true,scannedAt,
+      items:batch.items.map(item=>({...item,likeState:'',commentState:''}))};
+  }
   /* 目录跟着状态一起换，所以选择也在这里对齐一次：上一轮选的主题可能已经
      被关掉或从目录里消失，留着它会让「发布」按钮面对一个后端不认的主题。 */
   qzoneSyncPublishSelection();
@@ -4733,6 +4747,14 @@ function qzoneHeadMarkup(status){
     ${actions}
   </header>`;
 }
+function qzoneLifeGateMarkup(gate){
+  if(!gate?.at||!qzoneSettings().life_publish_enabled)return '';
+  const source={jev:'Laya',llm:'轻量模型',review:'轻量复核',rules:'本地规则',draft:'起草'}[gate.tier]||'素材评估';
+  const reasons={private:'只有私密内容',duplicate:'和近期说说重复',planned:'只有计划',
+    vague:'缺少具体经历',unavailable:'复核暂不可用',no_public_detail:'缺少适合公开的新细节'};
+  const outcome=gate.choice==='post'?'通过，进入起草':('跳过 · '+(reasons[gate.reason]||'没有选出适合分享的片段'));
+  return `<p class="action-qzone-meta">${escapeHTML(`生活说说 · ${qzoneWhen(gate.at)} · ${source} · ${outcome}`)}</p>`;
+}
 function qzoneStatusMarkup(status,full){
   const tiles=[
     qzoneCredentialMarkup(status.credential),
@@ -4743,6 +4765,7 @@ function qzoneStatusMarkup(status,full){
   return `<div class="action-qzone-status">
     ${qzoneHeadMarkup(status)}
     <div class="action-qzone-grid${tiles.length===1?' is-single':''}">${tiles.join('')}</div>
+    ${full?qzoneLifeGateMarkup(status.runtime?.life_gate):''}
   </div>`;
 }
 function qzoneInstallMarkup(installed){
@@ -4894,6 +4917,7 @@ function qzonePostMarkup(item,index){
 function qzoneFeedBlockMarkup(feedGate,likeGate,commentGate){
   const scopeLabel=QZONE_SCOPES.find(([id])=>id===qzoneState.scope)?.[1]||'好友动态';
   const feed=qzoneFeed();
+  const batch=qzoneState.scope==='friends'&&feedGate.ok?qzoneStatus()?.runtime?.auto_feed:null;
   const hints=[feedGate.ok?'':feedGate.reason,likeGate.ok?'':`点赞：${likeGate.reason}`,
     commentGate.ok?'':`回复：${commentGate.reason}`].filter(Boolean);
   return `<div class="action-qzone-block">
@@ -4905,10 +4929,11 @@ function qzoneFeedBlockMarkup(feedGate,likeGate,commentGate){
       <button class="button small primary" type="button" data-qzone-action="scan" ${qzoneState.busy||!feedGate.ok?'disabled':''}>${I('refresh-cw')}<span>${qzoneActing('scan')?'正在刷空间…':'刷空间'}</span></button>
     </header>
     ${hints.map(text=>`<p class="action-qzone-hint">${I('info')}<span>${escapeHTML(text)}</span></p>`).join('')}
-    ${feed?`<p class="action-qzone-meta">${escapeHTML(`${scopeLabel} · ${feed.items.length} 条 · ${qzoneClock(feed.scannedAt)} 刷新`)}</p>
+    ${batch?.at&&!feed?.automatic?`<p class="action-qzone-meta">${escapeHTML(`最近定时浏览 · ${qzoneWhen(batch.at)} · ${batch.error?'读取失败':`读取 ${batch.count} 条`}`)}</p>`:''}
+    ${feed?`<p class="action-qzone-meta">${escapeHTML(`${scopeLabel} · ${feed.items.length} 条 · ${qzoneClock(feed.scannedAt)} ${feed.automatic?'定时浏览':'刷新'}`)}</p>
       ${feed.items.length?`<div class="action-qzone-feed">${feed.items.map(qzonePostMarkup).join('')}</div>`
         :'<p class="action-qzone-empty-line">这次没有读到动态。</p>'}`
-      :`<p class="action-qzone-empty-line">还没有刷过${scopeLabel}。</p>`}
+      :`<p class="action-qzone-empty-line">${batch?.at?'点击「刷空间」读取最新动态。':`还没有刷过${scopeLabel}。`}</p>`}
   </div>`;
 }
 /* 发布前必须先定主题与场景，所以两个下拉排在正文前面：
@@ -5858,7 +5883,7 @@ function renderMaintenancePageOriginal(){
   if(maintenancePane==='delivery-audit')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">投递账本</button></nav><section id="deliveryAuditWorkspace" aria-label="投递状态审计账本"></section></div>`;
   if(maintenancePane==='soul-sandbox')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">灵性沙盒</button></nav><section id="soulSandboxWorkspace" aria-label="灵性提示词对比沙盒"></section></div>`;
   if(maintenancePane==='context-editor')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="system-prompts">系统提示词</button><button type="button" aria-current="page">上下文编辑器</button></nav><section id="contextEditorWorkspace" aria-label="可视化上下文编辑器"></section></div>`;
-  return `<div class="maintenance-page"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section></div>`;
+  return `<div class="maintenance-page"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section><section id="kvCompactionWorkspace" class="maint-kv-compaction-workspace" aria-label="热缓存异步对话压缩设置"${maintenancePane==='cache'?'':' hidden'}></section></div>`;
 }
 function renderExpressionLearning(){
   return `<section id="expressionWorkspace" aria-label="表达学习设置">${consoleLoading('正在读取表达学习设置…')}</section>`;
@@ -6611,7 +6636,7 @@ const allFeatureDomainNotes={
   '群聊参与与行为':'群聊话题线、氛围参考、主动插话、复读处理与互动习惯学习。',
   '日记、睡眠与休息':'每日日记、角色状态与作息入睡、休息时段回复判定与书架阅读。',
   '生活节奏与防打扰':'忙碌时回复顺延，以及主动联系总闸、节律、免打扰与各类契机开关。',
-  'QQ 空间互动':'QQ 空间动态点赞、评论回复、说说发布、生活说说与各主题条件开关。',
+  'QQ 空间互动':'定时浏览好友动态、点赞、评论回复、生活说说与素材复核。',
   '图像、穿搭与创作':'对话生图与群图审核、角色参考图、衣柜穿搭与原生创作。',
   '学习与成长':'私聊与群聊表达学习、记忆整理策略、每日复盘及技能成长模拟。',
   '用户关系与准入':'熟人卡、跨窗口在场、新用户默认权限与未绑定陌生号婉拒。',
@@ -8347,6 +8372,8 @@ const configSearchLocations={
   poke:{next:'manage',tab:'expression',subtab:'platform',expressionModule:'expression-platform',root:'#pokePolicyWorkspace'},
   forward_intake:{next:'manage',tab:'understanding',understandingTab:'forwards',root:'#forwardIntakeWorkspace'},
   group_tool_budget:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
+  group_banter_fast_path:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
+  kv_history_compaction:{next:'manage',tab:'maintenance',subtab:'cache',root:'#kvCompactionWorkspace'},
   qzone:{next:'manage',tab:'action',root:'#qzoneConfigWorkspace'},
 };
 function contactSearchView(entry){
@@ -8781,7 +8808,7 @@ function searchableConfigEntries(){
     if(originalKey&&originalKey!==dottedKey&&!aliases.includes(originalKey))aliases.push(originalKey);
     if(dottedKey&&!aliases.includes(dottedKey))aliases.push(dottedKey);
     const wrapped={kind:'setting',entry:{...entry,aliases,dottedKey:dottedKey||entry.field},location,breadcrumb,
-      schemaPaths:String(entry.field||'').includes('.')?[entry.field]:(dottedKey?[dottedKey]:[]),
+      schemaPaths:[...new Set([...(String(entry.field||'').includes('.')?[entry.field]:(dottedKey?[dottedKey]:[])),...paths])],
       texts:{
         label:normalizeSearchText(entry.label),
         field:normalizeSearchText(dottedKey?`${entry.field} ${dottedKey}`:entry.field),
@@ -9051,8 +9078,8 @@ function renderSearchRowMarkup(result,index,terms,selected,options={}){
     const {entry,location}=result;
     const pageLabels={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',phone:'手机使用',mobile:'手机端连接',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
     const rootLabel=location.nativeConfig
-      ?(location.nativeConfig.plugin==='astrbot_plugin_memory_companion'?'我会牢牢记住你'
-        :location.nativeConfig.plugin==='astrbot_plugin_map_companion'?'陪伴地图':'陪伴 · 安装默认')
+      ?(location.nativeConfig.plugin==='astrbot_plugin_private_companion'?'陪伴 · 安装默认'
+        :NATIVE_PLUGIN_TITLES[location.nativeConfig.plugin]||'插件配置')
       :location.nativeExtension
       ?(entry.groupTitle||'原生扩展')
       :(String(entry.group||'').startsWith('plugin_config.')?'插件全局配置':(pageLabels[location.tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([tab])=>tab===location.tab)?.[2])||location.tab));
@@ -10356,12 +10383,14 @@ async function openSearchSetting(result){
   });
   return true;
 }
-const NATIVE_CONFIG_PLUGINS=new Set(['astrbot_plugin_private_companion','astrbot_plugin_memory_companion','astrbot_plugin_map_companion']);
 const NATIVE_PLUGIN_TITLES=Object.freeze({
+  ...Object.fromEntries((window.CompanionExperiencePresets?.ECOSYSTEM_UPGRADE_LINKS||[])
+    .filter(card=>card.actionType==='plugin_config'&&card.plugin)
+    .map(card=>[card.plugin,card.badge])),
   astrbot_plugin_private_companion:'我会永远陪着你',
   astrbot_plugin_memory_companion:'我会牢牢记住你',
-  astrbot_plugin_map_companion:'陪伴地图',
 });
+const NATIVE_CONFIG_PLUGINS=new Set(Object.keys(NATIVE_PLUGIN_TITLES));
 const CONFIG_PATH_PATTERN=/^[a-zA-Z_]\w*(?:\[\d{1,6}\])?(?:\.[a-zA-Z_]\w*(?:\[\d{1,6}\])?)*$/;
 function renderConfigPathForm(entry,path,message){
   return `<form class="config-path-form" method="dialog"><h3 id="configPathTitle">${escapeHTML(entry.label)}</h3>
