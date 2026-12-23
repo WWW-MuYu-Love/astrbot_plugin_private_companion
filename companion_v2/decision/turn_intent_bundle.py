@@ -115,18 +115,20 @@ _CORE_QUESTIONS: dict[str, dict[str, Any]] = {
     "media_request": {
         "type": "choice",
         "instructions": (
-            "判断用户本轮是否明确要求特定媒体形态，结合上下文并警惕惯用语、否定和裸确认词。"
-            "单纯“继续”“好啊”“可以”“给我发一下”若无明确画图/改图指向选 none；"
-            "“别唱双簧”“别唱衰”等惯用语或否定唱歌选 none。"
+            "按用户明确要求选择媒体。聊天、提问、讨论语音功能默认 none。要求看看角色外貌、发型或穿搭选 image_gen。"
+            "按附图创作（如“cos一下这个”“按这张图画”）选 image_gen，修改原图（如“帮我改一下这张图”）选 image_edit。"
+            "纯反应表情包、斗图和无文字裸图绝不判 image_gen。明确要求用表情包 cos/按这个画/改图时选 image_gen 或 image_edit。"
+            "口头打趣（如“有高马尾摸吗？”）、查看文字（如“看看这段代码”）、无图指代的“继续/好啊/可以”及非唱歌惯用语选 none。"
         ),
         "criteria": {
-            "none": "普通聊天或无明确媒体形式要求（含无图指代的“继续/好啊/可以”及非唱歌惯用语）。",
-            "text_only": "明确要求只用文字回复、不要发语音或音频。",
-            "voice": "明确要求发语音、ASMR、耳语/哄睡音频、念/读出来或听对方声音说话。",
-            "voice_sing": "明确且非否定地要求唱歌或哼唱一段（不含“唱双簧/唱衰”等比喻）。",
-            "image_gen": "明确要求画图、生图、来张自拍/照片/头像或全新配图。",
-            "image_edit": "明确要求修改、重画或基于附图/刚生成的图做局部调整。",
-            "sticker": "明确要求发一张表情包、梗图、反应图或贴纸。",
+            "none": "普通聊天、询问“怎么都不发语音？”、纯反应表情包、裸图或无明确媒体要求。",
+            # Laya encodes the label too. "text_only" attracts ordinary text inputs.
+            "opt_out": "不方便听语音，只发文字，打字就好，不要语音。",
+            "voice": "想听声音、用语音说给我听、读出来、ASMR、耳语哄睡。",
+            "voice_sing": "明确要求唱歌或哼唱。否定句和“唱双簧”“唱衰”等惯用语选 none。",
+            "image_gen": "画图/自拍/cos/换装/风格化展示，看看你扎高马尾、看看你今天穿什么。纯反应表情包不选此项。",
+            "image_edit": "修改、重画附图/表情包/刚生成的图，如“帮我改一下这张图”。",
+            "sticker": "明确要求发一张表情包、梗图、反应图或斗图贴纸。",
             "qq_bubble_react": "明确要求给某条消息气泡贴 QQ 回应表情。",
         },
     },
@@ -255,15 +257,16 @@ _HOST_TOOL_HINT_INSTRUCTIONS = (
 _TEMPORAL_RECALL_SCOPE_QUESTION: dict[str, Any] = {
     "type": "choice",
     "instructions": (
-        "判断用户本轮追问或提及的回忆时间范围；未指向特定时间段或仅讨论当下/未来选 none。"
+        "仅依据用户本轮新发言判断其追问的回忆时间窗；未指向特定时段、仅谈当下/未来或习惯性泛指（如“经常/一直/每次”）选 none。"
+        "忽略 <Quoted Message> 引用历史中的时间词及系统时钟，即使深夜或凌晨（00:00–05:00）也只看用户本轮自己的话。"
     ),
     "criteria": {
-        "none": "未指定历史时间窗，或仅谈此刻/未来安排。",
-        "recent_moments": "刚才、刚刚、前几分钟或刚发生的片刻。",
+        "none": "未指定历史时间窗、习惯性/反复泛指（如“经常/一直/每次”）、仅谈此刻/未来，或时间词仅出现在 <Quoted Message> 引用中或来自系统深夜时钟。",
+        "recent_moments": "用户本轮明确指向刚才、刚刚、前几分钟或刚发生的片刻（不含“经常/一直/每次”及引用里的历史时间词）。",
         "today_morning": "今天早上、今早、清晨或上午。",
         "today_noon": "今天中午、午饭或午休时段。",
         "today_afternoon": "今天下午或傍晚前。",
-        "today_evening": "今天晚上、今晚或傍晚后。",
+        "today_evening": "用户明确提到“今天晚上/今晚/傍晚后”等过去或当晚时段事件（非仅因当前时钟处于深夜/凌晨）。",
         "today_all": "泛指今天一整天，未限定具体时段。",
         "yesterday": "昨天、昨晚或前一天。",
         "recent_days": "这几天、前两天、最近一周或近期。",
@@ -694,23 +697,30 @@ def render_turn_intent_state(
             for item in facts["recent_private_messages"][-4:]
             if isinstance(item, Mapping) and str(item.get("text") or "").strip()
         ]
+    if isinstance(facts.get("speaker_display_name"), str) and facts["speaker_display_name"].strip():
+        model_facts["speaker_display_name"] = facts["speaker_display_name"].strip()[:48]
     if isinstance(facts.get("recent_group_messages"), (list, tuple)):
-        model_facts["recent_group_messages"] = [
-            {
+        recent_group_items = []
+        for item in facts["recent_group_messages"][-18:]:
+            if not isinstance(item, Mapping) or not str(item.get("text") or "").strip():
+                continue
+            cleaned_item = {
                 "speaker_id": item.get("speaker_id"),
-                "text": str(item.get("text") or "")[:320],
+                "text": str(item.get("text") or "")[:260],
                 "received_at": str(item.get("received_at") or "")[:64],
             }
-            for item in facts["recent_group_messages"][-4:]
-            if isinstance(item, Mapping) and str(item.get("text") or "").strip()
-        ]
+            dn = str(item.get("display_name") or "").strip()[:48]
+            if dn:
+                cleaned_item["display_name"] = dn
+            recent_group_items.append(cleaned_item)
+        model_facts["recent_group_messages"] = recent_group_items
     if isinstance(facts.get("recent_group_bot_messages"), (list, tuple)):
         model_facts["recent_group_bot_messages"] = [
             {
-                "text": str(item.get("text") or "")[:320],
+                "text": str(item.get("text") or "")[:260],
                 "returned_at": str(item.get("returned_at") or "")[:64],
             }
-            for item in facts["recent_group_bot_messages"][-3:]
+            for item in facts["recent_group_bot_messages"][-8:]
             if isinstance(item, Mapping) and str(item.get("text") or "").strip()
         ]
     if isinstance(facts.get("role_state_summary"), Mapping) and facts["role_state_summary"]:
@@ -777,12 +787,15 @@ def parse_turn_intent_bundle(
         if head not in answers:
             continue
         choice = _extract_choice(answers.get(head))
-        if choice is None or choice not in HEAD_CHOICES[head]:
-            continue
         if asked_questions is not None:
             criteria = (asked_questions.get(head) or {}).get("criteria")
             if isinstance(criteria, Mapping) and choice not in criteria:
                 continue
+        # Validate the model-facing label first, then keep the v1 bundle vocabulary.
+        if head == "media_request" and choice == "opt_out":
+            choice = "text_only"
+        if choice is None or choice not in HEAD_CHOICES[head]:
+            continue
         parsed[head] = choice
         evaluated.append(head)
 

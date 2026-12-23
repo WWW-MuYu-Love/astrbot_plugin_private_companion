@@ -124,6 +124,15 @@ def _trim(value, maximum=DEFAULT_SAMPLE_CHARS):
     return value if len(value) <= maximum else value[:maximum]
 
 
+def canonicalize_expression_sample_text(raw_text, *, top_level_text_only=False, sample_chars=DEFAULT_SAMPLE_CHARS):
+    """Single source of truth for expression sample normalization across prepare and validate."""
+    return _trim(_input_material(raw_text, top_level_text_only), sample_chars)
+
+
+def _input_material(raw_text, top_level_text_only):
+    return extract_top_level_user_plain_text(raw_text) if top_level_text_only else str(raw_text or "")
+
+
 class ExpressionSampleCatalog:
     """Recheckable expression samples from one exact private or group scope."""
 
@@ -339,8 +348,11 @@ class ExpressionSampleCatalog:
             if member_ids is not None and event.principal.native_account_id not in member_ids:
                 continue
             content_hash = digest(raw_text)
-            text = extract_top_level_user_plain_text(raw_text) if top_level_text_only else raw_text
-            text = _trim(text, sample_chars)
+            text = canonicalize_expression_sample_text(
+                raw_text,
+                top_level_text_only=top_level_text_only,
+                sample_chars=sample_chars,
+            )
             if text:
                 sample = StyleSample(self.input_handle(event), text, event.principal.native_account_id,
                                      event.received_at, row["input_sequence"], content_hash)
@@ -426,7 +438,7 @@ class ExpressionSampleCatalog:
                     event, raw_text = self._input_text(row, context, at, _authorized_keys=authorized_keys)
                 except TaskError:
                     continue
-                text = extract_top_level_user_plain_text(raw_text) if top_level_text_only else raw_text
+                text = _input_material(raw_text, top_level_text_only)
                 if text.strip() and (member_ids is None or event.principal.native_account_id in member_ids):
                     count += 1
                     latest = max(latest, row["input_sequence"])
@@ -463,7 +475,7 @@ class ExpressionSampleCatalog:
         return moment if moment is not None and stamp(closed_at) < moment else None
 
     def describe_handles(self, handles, opened_at, closed_at, context, at, *,
-                         source_kind=REPLY_SAMPLE_SOURCE, durable=False):
+                         source_kind=REPLY_SAMPLE_SOURCE, durable=False, top_level_text_only=False):
         """Return named samples only after rechecking their original source.
 
         ``durable`` says the handles are evidence already stored for a rule or
@@ -504,7 +516,7 @@ class ExpressionSampleCatalog:
                             continue
                         handle = self.input_handle(event)
                         if handle in known:
-                            descriptions[handle] = text
+                            descriptions[handle] = _input_material(text, top_level_text_only)
                             known.discard(handle)
                         if not known:
                             break
@@ -529,7 +541,7 @@ class ExpressionSampleCatalog:
         return [descriptions[handle] for handle in requested]
 
     async def describe_handles_async(self, handles, opened_at, closed_at, context, at, *,
-                                     source_kind=REPLY_SAMPLE_SOURCE, durable=False):
+                                     source_kind=REPLY_SAMPLE_SOURCE, durable=False, top_level_text_only=False):
         """Offload ``describe_handles`` SQLite evidence verification off the event loop."""
         return await asyncio.to_thread(
             self.describe_handles,
@@ -540,6 +552,7 @@ class ExpressionSampleCatalog:
             at,
             source_kind=source_kind,
             durable=durable,
+            top_level_text_only=top_level_text_only,
         )
 
     async def resolve_handles_async(self, handles, opened_at, closed_at, context, at, *,
@@ -555,7 +568,8 @@ class ExpressionSampleCatalog:
             source_kind=source_kind,
         )
 
-    async def new_inputs_async(self, context, at, *, after_sequence=0, window_hours=720, member_ids=None):
+    async def new_inputs_async(self, context, at, *, after_sequence=0, window_hours=720, member_ids=None,
+                               top_level_text_only=True):
         """Offload ``new_inputs`` SQLite scan off the event loop."""
         return await asyncio.to_thread(
             self.new_inputs,
@@ -564,9 +578,11 @@ class ExpressionSampleCatalog:
             after_sequence=after_sequence,
             window_hours=window_hours,
             member_ids=member_ids,
+            top_level_text_only=top_level_text_only,
         )
 
-    async def inspect_inputs_async(self, context, at, *, window_hours, sample_chars, member_ids=None):
+    async def inspect_inputs_async(self, context, at, *, window_hours, sample_chars, member_ids=None,
+                                   top_level_text_only=True):
         """Offload ``inspect_inputs`` SQLite scan off the event loop."""
         return await asyncio.to_thread(
             self.inspect_inputs,
@@ -575,6 +591,7 @@ class ExpressionSampleCatalog:
             window_hours=window_hours,
             sample_chars=sample_chars,
             member_ids=member_ids,
+            top_level_text_only=top_level_text_only,
         )
 
     async def collect_async(self, context, at, **kwargs):
@@ -583,6 +600,114 @@ class ExpressionSampleCatalog:
 
     def catalogue(self, samples):
         return [{"handle": item.handle, "text": item.text} for item in samples.samples]
+
+    def batch_group_evidence_contexts(self, keys, context):
+        """Batch-resolve group evidence contexts for many ``context_key``s in O(1) SQL reads."""
+        if context.scope.kind is not ScopeKind.GROUP:
+            return {}
+        unique = tuple(dict.fromkeys(k for k in keys if type(k) is str and len(k) == 64))
+        if not unique:
+            return {}
+        from companion_v2.storage.native_dedup import resolve_context_json
+
+        resolved = {}
+        handled = set()
+
+        def _try_accept(key, raw_json, *, mark_on_valid=False):
+            if key in resolved:
+                return True
+            try:
+                original = TaskContext.restore(json.loads(resolve_context_json(self.runtime, raw_json)))
+            except (TypeError, ValueError, KeyError):
+                return False
+            if original.key == key:
+                if mark_on_valid:
+                    handled.add(key)
+                if same_stable_group_scope(
+                    original.scope,
+                    context.scope,
+                    left_role=original.role_binding.role,
+                    right_role=context.role_binding.role,
+                ):
+                    resolved[key] = original
+                    handled.add(key)
+                    return True
+            return False
+
+        # 1. Batched latest-per-key conversation_batches lookup (exact match to ORDER BY rowid DESC LIMIT 1).
+        for start in range(0, len(unique), 400):
+            chunk = unique[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            try:
+                rows = self.runtime.read_all(
+                    f"""SELECT origin_key, context_json
+                        FROM conversation_batches
+                        WHERE rowid IN (
+                            SELECT MAX(rowid) FROM conversation_batches
+                            WHERE origin_key IN ({marks})
+                            GROUP BY origin_key
+                        )""",
+                    chunk,
+                )
+            except Exception:
+                rows = ()
+            for row in rows:
+                k = row["origin_key"]
+                handled.add(k)
+                _try_accept(k, row["context_json"])
+
+        # 2. Fast indexed join via conversation_contexts + EXISTS on native input observations.
+        missing = [k for k in unique if k not in handled]
+        if missing:
+            for start in range(0, len(missing), 400):
+                chunk = missing[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                try:
+                    rows = self.runtime.read_all(
+                        f"""SELECT c.context_key, c.context_json
+                            FROM conversation_contexts c
+                            WHERE c.rowid IN (
+                                SELECT MAX(rowid) FROM conversation_contexts
+                                WHERE context_key IN ({marks})
+                                GROUP BY context_key
+                            )
+                              AND EXISTS (
+                                  SELECT 1 FROM conversation_native_observations o
+                                  WHERE o.context_key = c.context_key
+                                    AND o.kind = 'input'
+                                    AND o.delivery_state = 'input_observed'
+                              )""",
+                        chunk,
+                    )
+                except Exception:
+                    rows = ()
+                for row in rows:
+                    _try_accept(row["context_key"], row["context_json"], mark_on_valid=True)
+
+        # 3. Batched fallback for legacy/unhashed keys stored inline in conversation_native_observations.
+        still_missing = [k for k in unique if k not in handled]
+        if still_missing:
+            for start in range(0, len(still_missing), 400):
+                chunk = still_missing[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                try:
+                    rows = self.runtime.read_all(
+                        f"""SELECT context_key, context_json
+                            FROM conversation_native_observations
+                            WHERE rowid IN (
+                                SELECT MAX(rowid) FROM conversation_native_observations
+                                WHERE context_key IN ({marks})
+                                  AND kind = 'input'
+                                  AND delivery_state = 'input_observed'
+                                GROUP BY context_key
+                            )""",
+                        chunk,
+                    )
+                except Exception:
+                    rows = ()
+                for row in rows:
+                    _try_accept(row["context_key"], row["context_json"], mark_on_valid=True)
+        return resolved
 
     def evidence_context(self, window, context):
         key = window.get("context_key")

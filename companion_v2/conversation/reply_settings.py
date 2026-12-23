@@ -169,7 +169,7 @@ GROUP_SAFETY_DEFAULTS = {"enable_group_injection_guard": True,
 # in their own sections; this is the one place that says whether that source may
 # cancel a reply at all.
 SILENCE_DEFAULTS = {"recall_silence_enabled": True}
-PROMPT_DIET_DEFAULTS = {"prompt_minimal_persona_mode": True}
+PROMPT_DIET_DEFAULTS = {"prompt_minimal_persona_mode": False}
 THINKING_MONOLOGUE_DEFAULTS = {"first_person_thinking_monologue_enabled": True}
 
 # What one reply may carry beyond its text and originals. The component order
@@ -531,6 +531,7 @@ def validate(values):
     voice = set(voice_settings())
     optional_voice_fields = {
         "voice_conversion_scope",
+        "voice_min_speech_chars",
         "voice_asmr_enabled",
         "voice_asmr_mode",
         "voice_asmr_reference_id",
@@ -713,6 +714,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               "part_gap_ms": (0, 60000), "voice_cooldown_seconds": (0, 86400),
               "part_gap_min_ms": (100, 60000), "part_gap_max_ms": (100, 60000),
               "part_gap_log_base": (1.1, 5.0),
+              "voice_min_speech_chars": (0, 200),
               "voice_max_speech_chars": (1, 10000), "voice_timeout_seconds": (1, 300),
               "voice_group_ambient_max_stale_seconds": (0, 600),
               "voice_stream_read_idle_timeout_seconds": (0, 180),
