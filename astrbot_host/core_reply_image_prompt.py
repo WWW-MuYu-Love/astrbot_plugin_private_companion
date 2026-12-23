@@ -27,6 +27,7 @@ from companion_v2.references.prompts import (
     text_wardrobe_material,
 )
 
+from .native_extensions.image_native.adapter import PREFERRED_ROUTE_DESCRIPTION
 from .native_extensions.request_context import set_system_instruction
 
 _EXPECTED_REFERENCE_DISABLED_CODES = frozenset({
@@ -229,6 +230,20 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
         properties["artifact_id"]["description"] = "产物ID；不要传空字符串。"
     if isinstance(properties.get("aspect_ratio"), dict):
         properties["aspect_ratio"]["description"] = "比例(默认留空;横3:2/16:9,竖2:3/9:16,方1:1)。"
+    if action in ("image.generate", "image.edit") and isinstance(properties.get("preferred_route"), dict):
+        route_desc = PREFERRED_ROUTE_DESCRIPTION
+        available = route.get("available_routes")
+        if isinstance(available, (list, tuple)):
+            valid_routes = [item for item in available if isinstance(item, str) and item.strip()]
+            if len(valid_routes) > 1:
+                listed = "、".join(
+                    f"{item}（默认）" if idx == 0 else item
+                    for idx, item in enumerate(valid_routes)
+                )
+                route_desc += f" 当前已启用路线：{listed}。"
+            elif len(valid_routes) == 1:
+                route_desc += f" 当前仅启用单一路线：{valid_routes[0]}（留空即可）。"
+        properties["preferred_route"]["description"] = route_desc
     if isinstance(properties.get("use_identity_reference"), dict):
         properties["use_identity_reference"]["description"] = "传人设图(默认true;新人物false)。"
     if action in ("image.generate", "image.edit"):
@@ -262,6 +277,31 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
         if isinstance(properties.get("mask_index"), dict):
             properties["mask_index"]["description"] = "蒙版序号(先附图后素材)。"
     return description, parameters
+
+
+def _configured_available_routes(settings, endpoints, routes, *, nai, operation):
+    """Return static config-level enabled route tokens in configured priority order."""
+    available = []
+    seen = set()
+    for route in routes:
+        if not isinstance(route, str) or route in seen:
+            continue
+        if route.startswith("online:"):
+            endpoint = endpoints.get(route[7:])
+            if isinstance(endpoint, Mapping) and endpoint.get("enabled") is True:
+                available.append(route)
+                seen.add(route)
+        elif route == "nai":
+            if (isinstance(nai, Mapping) and nai.get("available") is True
+                    and operation in (nai.get("operations") or ("generate", "edit"))):
+                available.append(route)
+                seen.add(route)
+        elif route in ("comfyui", "sd_webui"):
+            cfg = settings.get(route) if isinstance(settings, Mapping) else None
+            if isinstance(cfg, Mapping) and str(cfg.get("base_url") or "").strip():
+                available.append(route)
+                seen.add(route)
+    return available
 
 
 def core_image_tools(session, offered):
@@ -298,11 +338,17 @@ def core_image_tools(session, offered):
             configuration = None
         if configuration:
             nai = configuration.get("nai") or {}
+            config_settings = configuration.get("settings") or {}
             route_settings = {}
             for action in ("image.generate", "image.edit"):
                 operation = action.removeprefix("image.")
-                _, routes = model_route_material._image_routes(configuration["settings"], operation)
+                endpoints, routes = model_route_material._image_routes(config_settings, operation)
                 current = {"prompt_format": values["prompt_format"]}
+                available_routes = _configured_available_routes(
+                    config_settings, endpoints, routes, nai=nai, operation=operation,
+                )
+                if available_routes:
+                    current["available_routes"] = available_routes
                 if (routes and routes[0] == "nai" and nai.get("available")
                         and operation in (nai.get("operations") or ("generate", "edit"))):
                     current.update(
@@ -912,7 +958,14 @@ def resolve_identity_reference_call(session, action, arguments):
         if omitted_stale_artifact and not identifiers and not roles:
             return action, {**working_args, "reference_ids": [base],
                             "reference_indices": [], "reference_roles": ["identity"]}
-        if not identifiers or not roles:
+        indices = working_args.get("reference_indices")
+        has_explicit_attachment = (
+            isinstance(indices, list)
+            and bool(indices)
+            and all(type(index) is int and index >= 0 for index in indices)
+            and len(set(indices)) == len(indices)
+        )
+        if (not identifiers and not has_explicit_attachment) or not roles:
             return action, arguments
     if action == "image.generate":
         if "characters" in working_args:
@@ -949,6 +1002,8 @@ def resolve_identity_reference_call(session, action, arguments):
     from .model_route_material import image_edit_reference_limit
     limit = image_edit_reference_limit(getattr(session.application, "native_tool_port", None))
     if len(roles) >= (limit or 8):
+        if not identifiers:
+            return action, working_args
         raise TaskError("image_identity_reference_limit", "no reference slot remains for the base identity; explicitly opt out or free one slot")
     if reanchor_face:
         return action, {
@@ -978,7 +1033,7 @@ def _identity_reference_guidance_static(reference_limit=None):
             "才用 reference_indices=[] 只选身份参考。"
         )
     return (
-        "当 companion_v2_context.image_reference_material 提供可用的 identity 身份参考时，"
+        "当 companion_v2_context.image_reference_material（或 [生图参考]）提供可用的 identity 身份参考时，"
         "其中标注 base_identity 的素材应作为主身份锚点。"
         "角色新图默认实际上传这张基础人设图；宿主会将遗漏身份图的 image.generate 转成已授权的 image.edit。"
         "若本次明确不应上传人设图（例如全新人物或用户要求不用人设图），设置 use_identity_reference=false，"
@@ -990,35 +1045,73 @@ def _identity_reference_guidance_static(reference_limit=None):
         "只有没有可用身份参考，或用户明确要求全新角色时才使用 image.generate。"
         "选用身份参考后，prompt 只写动作、镜头、场景、光线和用户明确要求的变化；"
         "不要重复发色、眼睛、脸型、发饰等已由参考图提供的固定外貌，也不要无故换脸。"
+        "若画面需要与参考资料中声明了 co_character 的关联人物同框（匹配 subject_name/subject_aliases），"
+        "额度允许时同时把主角色 base_identity 与该 co_character 放入 reference_ids，"
+        "对应填写 reference_roles=[\"identity\",\"co_character\"]，并在 prompt 按顺序指明图一、图二对应的人物，不要凭空脑补对方发色或眼镜。"
+        "关联人物素材默认锁脸不锁衣（outfit_lock=request），同框时按季节、室内外场景或用户要求在 prompt 为对方自然换装，勿照抄参考图旧外衣；同一人物有多张不同场合素材时按场景优先选用。"
+        "从单人特写或旧图切换为全新双人互动或大姿势重排（如拥抱、公主抱、全景）且无需延续旧近景时，"
+        "应显式传 reference_indices=[] 仅用角色与服装参考图重新构图，避免省略 reference_indices 误锁上一张近景。"
     )
 
 
 def _attachment_guidance(session):
-    """Name this turn's direct attachments so the model cannot silently drop them."""
+    """Name this turn's attachments and distinguish QQ stickers from photos."""
     from companion_v2.adapters.astrbot.native import NativeImageLocator
     locators = getattr(session, "image_locators", ()) or ()
-    count = 0
+    entries: list[bool] = []
     for item in locators:
         if isinstance(item, NativeImageLocator):
-            count += 1
+            entries.append(bool(getattr(item, "is_sticker", False)))
         elif hasattr(item, "images"):
             quoted_images = getattr(item, "images", ()) or ()
-            if quoted_images:
-                count += len(quoted_images)
+            for quoted_item in quoted_images:
+                entries.append(bool(getattr(quoted_item, "is_sticker", False)))
+    count = len(entries)
     if count == 0:
         return ""
-    indices = "0" if count == 1 else f"0 到 {count - 1}"
+    sticker_indices = [idx for idx, flag in enumerate(entries) if flag]
+    photo_indices = [idx for idx, flag in enumerate(entries) if not flag]
+    if not sticker_indices:
+        indices = "0" if count == 1 else f"0 到 {count - 1}"
+        return (
+            f"本轮用户随消息附了 {count} 张图（按顺序对应 reference_indices 的 {indices}）。"
+            "如果这轮要改图、且用户指着附图说“这个/这张/改这张/换表情/照这个/同款/按这张来”，"
+            "必须调用改图工具（image.edit），不要误走从零生成（image.generate）；仅基于附图直接改图可只传 prompt，"
+            "需要精确挑图或叠加角色身份时，附图就是改图依据：reference_indices 选中对应序号，"
+            "reference_roles 先写附图用途（scene、style、pose、outfit 等），"
+            "额度允许时再按顺序追加 reference_ids 的 identity；"
+            "不要用 reference_indices=[] 把本轮附图排除。"
+            "模仿附图姿势时，必须实际上传该图并赋予 pose，同时保留 identity；"
+            "不能只把姿势写成文字后省略附图，prompt 要按顺序写明图一姿势、图二身份等用途。"
+            "只有用户没有指向附图时，才用 reference_indices=[] 只选已存素材。"
+        )
+    sticker_str = "、".join(str(i) for i in sticker_indices)
+    if not photo_indices:
+        header = (
+            "本轮用户随消息附了 1 张图（索引 0 为 [表情包]）。"
+            if count == 1
+            else f"本轮用户随消息附了 {count} 张图（索引 {sticker_str} 均为 [表情包]）。"
+        )
+        return (
+            header
+            + "若对方明确要求 cos、模仿、按该表情包来画或直接编辑该表情包，"
+            "正常调用改图工具（image.edit），用 reference_indices 选中对应序号，"
+            "reference_roles 先写附图用途（pose、style、edit_source 等），"
+            "额度允许时再按顺序追加 reference_ids 的 identity；"
+            "模仿姿势时必须实际上传该图并赋予 pose，prompt 按顺序写明图一姿势、图二身份。"
+            "若只是聊天、要自拍或要合照时顺手带的反应表情包，切勿将其当成待编辑底图，"
+            "应传 reference_indices=[]，仅选已保存的角色与场景参考素材。"
+        )
+    photo_str = "、".join(str(i) for i in photo_indices)
     return (
-        f"本轮用户随消息附了 {count} 张图（按顺序对应 reference_indices 的 {indices}）。"
-        "如果这轮要改图、且用户指着附图说“这个/这张/改这张/换表情/照这个/同款/按这张来”，"
-        "必须调用改图工具（image.edit），不要误走从零生成（image.generate）；仅基于附图直接改图可只传 prompt，"
-        "需要精确挑图或叠加角色身份时，附图就是改图依据：reference_indices 选中对应序号，"
+        f"本轮用户随消息附了 {count} 张图（索引 {photo_str} 为普通图片/照片，索引 {sticker_str} 为 [表情包]）。"
+        "若对方明确要求 cos、模仿或编辑上述 [表情包]，正常用 reference_indices 选中对应序号；"
+        "若只是聊天或要合照时顺手带的反应表情包，切勿把 [表情包] 索引当成待编辑底图。"
+        f"要基于普通图片/照片改图或模仿姿势时，调用改图工具（image.edit），用 reference_indices 仅选中对应照片序号（如 [{photo_indices[0]}]），"
         "reference_roles 先写附图用途（scene、style、pose、outfit 等），"
-        "额度允许时再按顺序追加 reference_ids 的 identity；"
-        "不要用 reference_indices=[] 把本轮附图排除。"
-        "模仿附图姿势时，必须实际上传该图并赋予 pose，同时保留 identity；"
-        "不能只把姿势写成文字后省略附图，prompt 要按顺序写明图一姿势、图二身份等用途。"
-        "只有用户没有指向附图时，才用 reference_indices=[] 只选已存素材。"
+        "额度允许时再按顺序追加 reference_ids 的 identity，不要把顺手带的反应表情包一并选入；"
+        "模仿附图姿势时必须实际上传对应图并赋予 pose，同时保留 identity。"
+        "若对方未指向任何本轮附图、只要角色自拍或合照，传 reference_indices=[] 仅选已存角色与场景参考素材。"
     )
 
 
@@ -1104,6 +1197,56 @@ def prefetch_core_image_reference_material(session, offered, values):
         return None
 
 
+def _preferred_route_system_guidance(actions, values) -> str:
+    """Return one static config-only guidance line when multiple image routes are enabled.
+
+    When image tools are deferred behind ``companion_tool_search`` / ``astrbot_invoke_tool``,
+    the model does not see parameter schemas upfront; surfacing this single static line
+    inside ``image_output`` keeps ``preferred_route`` discoverable while preserving
+    byte-identical ``system_hash`` across turns.
+    """
+    if not isinstance(values, Mapping):
+        return ""
+    route_map = values.get("tool_prompt_routes")
+    per_action: list[tuple[str, list[str]]] = []
+    for action in ("image.generate", "image.edit"):
+        if action not in actions:
+            continue
+        entry = route_map.get(action) if isinstance(route_map, Mapping) else None
+        raw = entry.get("available_routes") if isinstance(entry, Mapping) else None
+        if raw is None and action == "image.generate":
+            raw = values.get("available_routes")
+        if not isinstance(raw, (list, tuple)):
+            continue
+        cleaned = [item for item in raw if isinstance(item, str) and item.strip()]
+        if cleaned:
+            per_action.append((action, cleaned))
+    if not any(len(routes) > 1 for _, routes in per_action):
+        return ""
+
+    def _fmt(routes: list[str]) -> str:
+        return "、".join(f"{item}（默认）" if idx == 0 else item for idx, item in enumerate(routes))
+
+    unique_lists: list[list[str]] = []
+    for _, routes in per_action:
+        if routes not in unique_lists:
+            unique_lists.append(routes)
+    if len(unique_lists) == 1:
+        route_summary = f"当前已启用路线：{_fmt(unique_lists[0])}"
+    else:
+        labels = {"image.generate": "文生图", "image.edit": "改图"}
+        route_summary = "当前已启用路线：" + "；".join(
+            f"{labels[action]}={_fmt(routes)}" for action, routes in per_action
+        )
+    has_nai = any("nai" in routes for _, routes in per_action)
+    nai_tip = '选择 "nai" 时 prompt 直接写英文 Danbooru 标签或简洁英文描述。' if has_nai else ""
+    return (
+        '当用户明确点名指定特定画风或生图后端（如 NAI/NovelAI、ComfyUI、SD WebUI 或某在线端点）时，'
+        '在 image.generate / image.edit 参数中传 preferred_route="<路线名>"'
+        f"（{route_summary}）；日常未点名时留空走默认路线。{nai_tip}"
+    )
+
+
 def inject_core_image_prompt(session, request, offered, values, *,
                              precomputed_reference_material=_IMAGE_REFERENCE_UNSET):
     """Keep configuration in system and per-turn hints in the turn suffix."""
@@ -1180,6 +1323,9 @@ def inject_core_image_prompt(session, request, offered, values, *,
             "填入 companion_v2_qzone_post_publish 的 image_ids 一并上传发布，不必先用 send_message_to_user 发送；"
             "只有发布回执 verified=true 且 images_verified=true 才能说图文已发到空间。"
         )
+    route_guidance = _preferred_route_system_guidance(actions, values)
+    if route_guidance:
+        instruction += "\n" + route_guidance
     if reference_limit is not None:
         instruction += f"\n当前生图改图路线最多接收 {reference_limit} 张参考图。"
         if reference_limit == 1:
@@ -1198,7 +1344,7 @@ def inject_core_image_prompt(session, request, offered, values, *,
         # image.edit is mounted so sys_hash never flips when daily outfits or
         # reference rows appear, rotate, or fail to load on a single turn.
         instruction += (
-            "\n本轮参考素材位于 companion_v2_context.image_reference_material。"
+            "\n本轮参考素材位于 companion_v2_context.image_reference_material（或 <companion_scene> 中的 [生图参考]）。"
             "角色自拍有可用身份锚点时，可通过改图工具的 reference_ids 与 reference_roles 保持人物一致；"
             "用户指向本轮附图时，先用 reference_indices 选中附图、reference_roles 先写附图用途，"
             "额度允许时再按顺序追加 reference_ids 的 identity；"

@@ -30,7 +30,11 @@ from astrbot.core.utils.quoted_message.onebot_client import OneBotClient
 
 from companion_v2.adapters.astrbot.history import fetch_onebot_history_record, parse_signed_int
 from companion_v2.adapters.astrbot.native import NativeImageLocator, event_account_id, event_platform_name
-from companion_v2.adapters.astrbot.quotes import image_locator
+from companion_v2.adapters.astrbot.quotes import (
+    align_raw_image_segments,
+    image_locator,
+    is_qq_sticker_segment,
+)
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
 from companion_v2.conversation.media.models import (
     CapturedImage,
@@ -45,6 +49,10 @@ from companion_v2.sources.governance import bind
 from companion_v2.sources.models import GovernanceState, SourceRecord
 
 from .media import inspect_image, load_native_image, public_url
+from .core_reply_followup_guard import (
+    record_followup_quoted_image_hashes,
+    record_followup_quoted_message_ids,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -108,6 +116,7 @@ class _OneBotRawImageSegment:
     file_id: str = ""
     base64_data: str = ""
     md5: str | None = None
+    is_sticker: bool = False
 
 
 @dataclass(frozen=True)
@@ -1014,6 +1023,9 @@ def _track_and_materialize_quoted_image(event: Any, captured: CapturedImage) -> 
     tracker = getattr(event, "track_temporary_local_file", None)
     if callable(tracker):
         tracker(path_str)
+    content_hash = getattr(getattr(captured, "descriptor", None), "content_hash", None)
+    if isinstance(content_hash, str) and content_hash:
+        record_followup_quoted_image_hashes(event, sha256s=(content_hash,))
     return path_str
 
 
@@ -1228,6 +1240,7 @@ def _extract_onebot_raw_image_segments(
                         file_id=file_id,
                         base64_data=b64,
                         md5=md5_hex,
+                        is_sticker=is_qq_sticker_segment(None, seg),
                     ))
             elif seg_type == "mface":
                 url = str(data.get("url") or "").strip()
@@ -1239,6 +1252,7 @@ def _extract_onebot_raw_image_segments(
                         url=url,
                         file_ref=file_ref,
                         md5=md5_hex,
+                        is_sticker=True,
                     ))
             elif seg_type == "file":
                 file_name = data.get("name") or data.get("file_name") or data.get("file") or ""
@@ -1273,6 +1287,7 @@ def _extract_onebot_raw_image_segments(
                     file_ref=file_ref,
                     file_id=file_id,
                     md5=extract_bare_image_md5(file_ref) or extract_bare_image_md5(file_id) or extract_bare_image_md5(url),
+                    is_sticker=is_qq_sticker_segment(None, {"type": seg_type, "data": kv_pairs}),
                 ))
             if len(segments) >= limit:
                 break
@@ -1676,6 +1691,8 @@ async def _repair_reply_components(
                     continue
             if verified_raw is not None:
                 raw_segments = _extract_onebot_raw_image_segments(verified_raw)
+                record_followup_quoted_message_ids(event, (reply_id,))
+                record_followup_quoted_image_hashes(event, md5s=(seg.md5 for seg in raw_segments))
         else:
             effective_sender = reply_sender
 
@@ -1867,7 +1884,7 @@ async def repair_quoted_images_for_core_llm(
                             tier1_count += slot_t1
                             local_md5_count += slot_md5
                             refreshed_embedded = tuple(
-                                image_locator(i, item.file, item.url)
+                                image_locator(i, item.file, item.url, is_sticker=is_qq_sticker_segment(item, None))
                                 for i, item in enumerate(matching_replies[0].chain or ())
                                 if isinstance(item, Image)
                             )
@@ -1956,9 +1973,9 @@ def recent_bare_image_locators(event) -> tuple[NativeImageLocator, ...]:
     if not isinstance(raw_locators, (list, tuple)):
         return ()
     normalized = []
-    for idx, item in enumerate(raw_locators):
-        if isinstance(item, NativeImageLocator):
-            normalized.append(replace(item, position=idx))
+    for item in raw_locators:
+        if isinstance(item, NativeImageLocator) and not item.is_sticker:
+            normalized.append(replace(item, position=len(normalized)))
             if len(normalized) >= MAX_INPUT_IMAGES:
                 break
     return tuple(normalized)
@@ -2011,18 +2028,38 @@ def frozen_image_locators(event, *, include_recent=False, include_multitarget=Tr
     """Freeze current attachments and quotes, in AstrBot's attachment order."""
     images, quotes = [], []
     seen_quote_ids: set[str] = set()
-    for position, part in enumerate(getattr(getattr(event, "message_obj", None), "message", ())):
+    msg_obj = getattr(event, "message_obj", None)
+    parts = tuple(getattr(msg_obj, "message", ()) or ())
+    direct_image_count = sum(1 for part in parts if type(part) is Image)
+    raw_image_segments = align_raw_image_segments(
+        getattr(msg_obj, "raw_message", None), direct_image_count,
+    )
+    raw_image_idx = 0
+    for position, part in enumerate(parts):
         if type(part) is Image:
-            images.append(image_locator(position, part.file, part.url))
+            raw_seg = raw_image_segments[raw_image_idx] if raw_image_idx < len(raw_image_segments) else None
+            raw_image_idx += 1
+            images.append(image_locator(
+                position, part.file, part.url,
+                is_sticker=is_qq_sticker_segment(part, raw_seg),
+            ))
         elif type(part) is Reply:
             identifier = _identifier(part.id)
             if identifier is None:
                 continue
             raw_chain = tuple(part.chain or ())
-            embedded = tuple(image_locator(index, item.file, item.url)
-                             for index, item in enumerate(raw_chain) if type(item) is Image)
+            embedded = tuple(
+                image_locator(index, item.file, item.url, is_sticker=is_qq_sticker_segment(item, None))
+                for index, item in enumerate(raw_chain) if type(item) is Image
+            )
             sender, client = _identifier(part.sender_id), None
-            if event_platform_name(event) != "telegram":
+            platform = event_platform_name(event)
+            if platform == "discord":
+                if not embedded:
+                    continue
+                if sender == str(event.client.user.id):
+                    sender = event_account_id(event)
+            elif platform != "telegram":
                 if raw_chain and not embedded:
                     # Host already populated Reply.chain with zero Image components;
                     # do not fabricate a phantom image quote for pure-text replies.
@@ -2177,6 +2214,8 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
         if len(raw_segments) > MAX_INPUT_IMAGES:
             raise TaskError("host_image_limit", "quoted images exceed the image intake budget")
         fallback_md5s = tuple(seg.md5 for seg in raw_segments)
+        record_followup_quoted_message_ids(quote.event, (quote.message_id,))
+        record_followup_quoted_image_hashes(quote.event, md5s=fallback_md5s)
         if resolve_from_original:
             raw_references = [
                 seg.url or seg.file_ref or seg.file_id or seg.base64_data
@@ -2186,7 +2225,12 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
             resolved = await ImageResolver(quote.event, quote.client).resolve_for_llm(raw_references)
             if len(resolved) >= len(raw_references) and len(raw_references) == len(raw_segments):
                 images = tuple(
-                    NativeImageLocator(index, value, host_resolved=True)
+                    NativeImageLocator(
+                        index,
+                        value,
+                        host_resolved=True,
+                        is_sticker=(raw_segments[index].is_sticker if index < len(raw_segments) else False),
+                    )
                     for index, value in enumerate(resolved)
                 )
             else:
@@ -2199,11 +2243,11 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
                 for seg in raw_segments:
                     primary_ref = seg.url or seg.file_ref or seg.file_id or seg.base64_data
                     if primary_ref and primary_ref in resolved_set:
-                        rebuilt.append(NativeImageLocator(len(rebuilt), primary_ref, host_resolved=True))
+                        rebuilt.append(NativeImageLocator(len(rebuilt), primary_ref, host_resolved=True, is_sticker=seg.is_sticker))
                         continue
                     if seg.base64_data:
                         if seg.base64_data.lower().startswith("base64://"):
-                            rebuilt.append(NativeImageLocator(len(rebuilt), seg.base64_data, host_resolved=True))
+                            rebuilt.append(NativeImageLocator(len(rebuilt), seg.base64_data, host_resolved=True, is_sticker=seg.is_sticker))
                             continue
                         decoded = await asyncio.to_thread(_decode_base64_image_bytes, seg.base64_data)
                         if decoded is not None:
@@ -2242,10 +2286,18 @@ async def _resolve_quoted_images(quote, context, check, *, app=None):
                             continue
                     next_resolved = next(extra_resolved_iter, None)
                     if next_resolved is not None:
-                        rebuilt.append(NativeImageLocator(len(rebuilt), next_resolved, host_resolved=True))
+                        rebuilt.append(NativeImageLocator(len(rebuilt), next_resolved, host_resolved=True, is_sticker=seg.is_sticker))
                 images = tuple(rebuilt)
         sent_at = raw.get("time") if type(raw.get("time")) is int and raw["time"] > 0 else sent_at
     _quote_sender(context, sender)
+    recovered_hashes = tuple(
+        item.image.descriptor.content_hash
+        for item in images
+        if isinstance(item, _LocalRecoveredImage)
+        and isinstance(getattr(getattr(item.image, "descriptor", None), "content_hash", None), str)
+    )
+    if recovered_hashes:
+        record_followup_quoted_image_hashes(quote.event, sha256s=recovered_hashes)
     return images, {"origin": "quoted_message", "original_message_id": quote.message_id,
                     "original_sender": sender, "sent_at_unix": sent_at, "component_position": quote.position}, fallback_md5s
 

@@ -11,6 +11,7 @@ from dataclasses import dataclass, is_dataclass
 from inspect import isawaitable
 import json
 import logging
+import re
 import time
 from typing import Any
 import weakref
@@ -440,14 +441,100 @@ _INDETERMINATE_ERROR_CLASS_NAMES = frozenset({
     "ClientConnectionError",
     "RemoteProtocolError",
 })
+_AMBIGUOUS_ONEBOT_RETCODES = frozenset({None, 100, "100", 1200, "1200"})
+_NTQQ_AMBIGUOUS_RESULT_241_RE = re.compile(r"\bresult\s*[:=]\s*241\b", re.IGNORECASE)
+_NTQQ_ERR_FIELD_RE = re.compile(r"\berr(?:_?msg)?\s*[:=]\s*(.*)$", re.IGNORECASE)
+_ONEBOT_UNCONFIRMED_RECEIPT_RE = re.compile(
+    r"\b(?:delivery\s+was\s+not\s+confirmed|returned\s+no\s+message\s+receipt)\b",
+    re.IGNORECASE,
+)
+_PLATFORM_MODERATION_ERR_RE = re.compile(
+    r"(?:禁言|敏感|违规|违禁|风控|审核|拦截|屏蔽|封禁|踢出|退群|无权限|权限不足"
+    r"|banned|muted|forbidden|permission|blocked|moderation|censor|risk[\s_-]*control|sensitive|spam)",
+    re.IGNORECASE,
+)
+
+
+def extract_ambiguous_onebot_send_code(error: BaseException) -> str | None:
+    """Return a short protocol code when an OneBot/NTQQ send error has ambiguous delivery.
+
+    NTQQ group sends can broadcast the message to the group and still return
+    ``PbSendMsg`` ``result=241`` with an empty or non-moderation ``errMsg``, or
+    omit the confirmation receipt. Those must be classified as ``send_unknown``
+    rather than a definite platform rejection so callers neither retry blindly
+    nor claim the message was blocked.
+    """
+    if not isinstance(error, Exception):
+        return None
+    mro_names = {cls.__name__ for cls in type(error).__mro__}
+    result = getattr(error, "result", None)
+    if not isinstance(result, Mapping):
+        info = getattr(error, "info", None)
+        if isinstance(info, Mapping):
+            result = info
+    is_mapping_result = isinstance(result, Mapping)
+    if "ActionFailed" not in mro_names and not is_mapping_result:
+        return None
+    retcode = result.get("retcode") if is_mapping_result else getattr(error, "retcode", None)
+    if retcode not in _AMBIGUOUS_ONEBOT_RETCODES:
+        return None
+
+    text_fields: list[str] = []
+    explicit_err_parts: list[str] = []
+    data_field = result.get("data") if is_mapping_result else None
+    if is_mapping_result:
+        payload_mappings = [result]
+        if isinstance(data_field, Mapping):
+            payload_mappings.append(data_field)
+        for payload in payload_mappings:
+            for key in ("wording", "message", "msg", "errMsg", "err_msg", "err"):
+                raw_val = payload.get(key)
+                if isinstance(raw_val, str) and raw_val.strip():
+                    text_fields.append(raw_val.strip())
+                    if key in ("errMsg", "err_msg", "err"):
+                        explicit_err_parts.append(raw_val.strip())
+    if not text_fields:
+        raw_str = str(error).strip()
+        if raw_str:
+            text_fields.append(raw_str)
+    combined_text = "\n".join(text_fields)
+
+    if combined_text and _ONEBOT_UNCONFIRMED_RECEIPT_RE.search(combined_text):
+        return "unconfirmed_receipt"
+
+    has_result_241 = bool(combined_text and _NTQQ_AMBIGUOUS_RESULT_241_RE.search(combined_text))
+    if not has_result_241 and is_mapping_result:
+        if result.get("result") in (241, "241") or (
+            isinstance(data_field, Mapping) and data_field.get("result") in (241, "241")
+        ):
+            has_result_241 = True
+    if not has_result_241:
+        return None
+
+    for field_text in text_fields:
+        match = _NTQQ_ERR_FIELD_RE.search(field_text)
+        if match is not None:
+            extracted = match.group(1).strip().strip("'\"<>}")
+            if extracted and extracted.lower() not in {"none", "null", "undefined"}:
+                explicit_err_parts.append(extracted)
+    err_detail = " ".join(explicit_err_parts).strip()
+    if err_detail and _PLATFORM_MODERATION_ERR_RE.search(err_detail):
+        return None
+    return "result=241"
+
+
+def is_ambiguous_onebot_send_error(error: BaseException) -> bool:
+    """Return True when *error* is an ambiguous OneBot/NTQQ send acknowledgement."""
+    return extract_ambiguous_onebot_send_code(error) is not None
 
 
 def is_definite_platform_rejection(error: BaseException) -> bool:
     """Return True only when the platform synchronously confirmed the send was NOT delivered.
 
     Indeterminate transport or lifecycle errors (``TimeoutError``, ``ConnectionError``,
-    ``NetworkError``, ``CancelledError``, HTTP 408/5xx, or generic runtime errors)
-    always return False so delivery remains classified as ``send_unknown``.
+    ``NetworkError``, ``CancelledError``, HTTP 408/5xx, ambiguous NTQQ/OneBot
+    ``result=241`` acknowledgements, or generic runtime errors) always return False
+    so delivery remains classified as ``send_unknown``.
     """
     if not isinstance(error, Exception):
         return False
@@ -455,6 +542,8 @@ def is_definite_platform_rejection(error: BaseException) -> bool:
         return False
     mro_names = {cls.__name__ for cls in type(error).__mro__}
     if mro_names & _INDETERMINATE_ERROR_CLASS_NAMES:
+        return False
+    if is_ambiguous_onebot_send_error(error):
         return False
     if "ActionFailed" in mro_names:
         result = getattr(error, "result", None)
@@ -1725,6 +1814,15 @@ def prepare_core_reply_event(
 
                 state["_private_input_signal"] = watch_private_window_input(runtime, scope)
 
+        # Preserve the bound SDK method for OneBot message ID capture.
+        if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+            from .core_reply_media_delivery import send_discord_core_reply
+
+            async def send_wire(message, *args, **kwargs):
+                return await send_discord_core_reply(event, state, message)
+        else:
+            send_wire = state["_original_send"]
+
         def _is_qq_platform() -> bool:
             platform_getter = getattr(event, "get_platform_name", None)
             return callable(platform_getter) and platform_getter() in _QQ_PACE_PLATFORMS
@@ -1797,7 +1895,7 @@ def prepare_core_reply_event(
             from .core_reply_behavior import observe_core_behavior_delivery
             observe_core_behavior_delivery(event, part, "started")
             try:
-                send_result = await state["_original_send"](wire, *args, **kwargs)
+                send_result = await send_wire(wire, *args, **kwargs)
             except BaseException as error:
                 if is_definite_platform_rejection(error):
                     release_pending_voice_claim(event)
@@ -1920,13 +2018,13 @@ def prepare_core_reply_event(
                             )
 
                         send_result = await send_voice_part_with_highway_retry(
-                            lambda: state["_original_send"](wire),
+                            lambda: send_wire(wire),
                             can_retry=_can_retry_deferred_voice,
                             before_retry=lambda: assert_core_reply_connection(event),
                             event_ref=str(state.get("prepared", {}).get("event_ref") or "unknown"),
                         )
                     else:
-                        send_result = await state["_original_send"](wire)
+                        send_result = await send_wire(wire)
                 except BaseException as error:
                     if is_definite_platform_rejection(error):
                         if is_voice and not delivered_any:
@@ -2244,7 +2342,9 @@ def prepare_core_reply_event(
                         sent_ok = await _send_deferred_media_chain(
                             chunk_chain,
                             is_voice=True,
-                            quote_msg_id="" if bridge_sent else unit_quote_id,
+                            # An empty anchor falls back to the initiating member.
+                            # Keep an explicit slot target even after a text bridge.
+                            quote_msg_id=unit_quote_id,
                         )
                         if sent_ok:
                             delivered_clips += 1
@@ -2406,7 +2506,7 @@ def prepare_core_reply_event(
                                                 unit_quote_id=str(slot_item.get("quote_msg_id") or ""),
                                                 unit_slot_context=slot_item,
                                                 skip_cooldown_claim=claimed_any_slot_voice,
-                                                force_multitarget_bridge=True,
+                                                force_multitarget_bridge=not getattr(event, "supports_voice_quote", False),
                                                 spec_for_drift=voice_spec,
                                             )
                                             if delivered_slot:
@@ -2601,7 +2701,7 @@ def prepare_core_reply_event(
                     if gate_outcome.message is None:
                         return None
                     message = gate_outcome.message
-                send_result = await state["_original_send"](message, *args, **kwargs)
+                send_result = await send_wire(message, *args, **kwargs)
                 if send_result is not False:
                     _observe_outbound_images(message)
                     try:
@@ -2750,7 +2850,7 @@ def prepare_core_reply_event(
                             lambda: _send_with_onebot_mid_capture(
                                 event,
                                 wire,
-                                state["_original_send"],
+                                send_wire,
                                 *args,
                                 capture_onebot_mid=False,
                                 **kwargs,
@@ -2763,7 +2863,7 @@ def prepare_core_reply_event(
                         send_result, captured_mid = await _send_with_onebot_mid_capture(
                             event,
                             wire,
-                            state["_original_send"],
+                            send_wire,
                             *args,
                             capture_onebot_mid=True,
                             **kwargs,
@@ -2811,9 +2911,11 @@ def prepare_core_reply_event(
                 notify_delivery("returned")
                 observe_core_behavior_delivery(event, part, "returned")
                 observe_generated_image_send(image_delivery, part, "returned")
-                notify_sent(sent_core_text(part))
+                from .core_reply_outbound import format_sent_text_with_sticker_marker
+                sent_with_sticker = format_sent_text_with_sticker_marker(sent_core_text(part), part)
+                notify_sent(sent_with_sticker)
                 if not state.get("_memory_segment_handled_by_seg"):
-                    part_text = sent_core_text(part).strip()
+                    part_text = sent_with_sticker.strip()
                     if part_text:
                         from .core_reply_followup_guard import _event_display_name, event_sender_id
                         from .core_reply_outbound import record_memory_outgoing_segment
@@ -2991,7 +3093,8 @@ def prepare_core_reply_event(
             if stream is not None and hasattr(stream, "__aiter__"):
                 from .core_reply_thinking_recovery import wrap_managed_stream_with_thinking_recovery
                 stream = wrap_managed_stream_with_thinking_recovery(event, state, stream)
-            accounted_by_parts = managed_core_stream or native_bubbles
+            # Discord buffers the stream and forwards it to event.send().
+            accounted_by_parts = managed_core_stream or native_bubbles or platform == "discord"
             state["_stream_send_accounted_by_parts"] = accounted_by_parts
 
             def start_stream() -> None:

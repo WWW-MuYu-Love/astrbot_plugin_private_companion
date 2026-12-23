@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+from collections import OrderedDict
 import inspect
 import logging
 import math
+import time
 
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
@@ -17,7 +19,11 @@ from companion_v2.conversation.multimodal_gate import (
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy, is_minimal_persona_mode, separate_spoken
-from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
+from companion_v2.expression.reactions import (
+    CONCURRENT_REVIEW_BATCH_SIZE,
+    DECISION_REVIEW_MAX_TIMEOUT_SECONDS,
+    MAX_REVIEW_ATTEMPTS,
+)
 from companion_v2.expression.reply_intent import (
     INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent,
     extract_reply_reaction_meta, reply_context_intent,
@@ -27,6 +33,111 @@ from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
 logger = logging.getLogger(__name__)
 REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS = 5.0
+DEFAULT_POST_TTS_REACTION_TAIL_WAIT_SECONDS = 6.0
+DEFAULT_DEFERRED_REACTION_MAX_WAIT_SECONDS = 14.0
+DEFAULT_DEFERRED_REACTION_STALENESS_SECONDS = 18.0
+_GROUP_TURN_EPOCH_MAX_KEYS = 512
+_GROUP_TURN_EPOCHS: OrderedDict[str, tuple[int, str]] = OrderedDict()
+_GROUP_TURN_EPOCH_SEQ = 0
+
+
+def _reaction_event_umo(event) -> str:
+    if event is None:
+        return ""
+    origin = getattr(event, "unified_msg_origin", None)
+    if isinstance(origin, str) and origin.strip():
+        return origin.strip()
+    session_id = getattr(event, "session_id", None)
+    return session_id.strip() if isinstance(session_id, str) and session_id.strip() else ""
+
+
+def _is_group_reaction_event(event, core=None) -> bool:
+    if isinstance(core, dict):
+        prepared = core.get("prepared")
+        if isinstance(prepared, dict):
+            ch = str(prepared.get("channel") or "").strip().lower()
+            if ch:
+                return ch == "group"
+    umo = _reaction_event_umo(event)
+    if "GroupMessage" in umo:
+        return True
+    msg_type = getattr(getattr(getattr(event, "message_obj", None), "type", None), "value", None)
+    return msg_type == "GroupMessage"
+
+
+def _record_group_turn_activity(event, turn_id: str) -> int:
+    """Advance the per-group turn epoch when a new group turn starts or finishes."""
+    global _GROUP_TURN_EPOCH_SEQ
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    if not _is_group_reaction_event(event, core):
+        return 0
+    umo = _reaction_event_umo(event)
+    if not umo:
+        return 0
+    cleaned_turn = str(turn_id or "").strip()
+    existing = _GROUP_TURN_EPOCHS.get(umo)
+    if existing is not None and cleaned_turn and existing[1] == cleaned_turn:
+        _GROUP_TURN_EPOCHS.move_to_end(umo)
+        return existing[0]
+    _GROUP_TURN_EPOCH_SEQ += 1
+    _GROUP_TURN_EPOCHS[umo] = (_GROUP_TURN_EPOCH_SEQ, cleaned_turn)
+    _GROUP_TURN_EPOCHS.move_to_end(umo)
+    while len(_GROUP_TURN_EPOCHS) > _GROUP_TURN_EPOCH_MAX_KEYS:
+        _GROUP_TURN_EPOCHS.popitem(last=False)
+    return _GROUP_TURN_EPOCH_SEQ
+
+
+def _current_group_turn_epoch(event, core=None) -> tuple[int, str]:
+    if not _is_group_reaction_event(event, core):
+        return (0, "")
+    umo = _reaction_event_umo(event)
+    if not umo:
+        return (0, "")
+    return _GROUP_TURN_EPOCHS.get(umo, (0, ""))
+
+
+def _is_deferred_group_reaction_superseded(event, core, reaction: dict) -> bool:
+    """Return True when a newer group turn has already started or replied on the same group."""
+    if not _is_group_reaction_event(event, core):
+        return False
+    turn_id = str(reaction.get("turn_id") or "").strip()
+    defer_epoch = int(reaction.get("_group_epoch_at_defer") or 0)
+    cur_epoch, cur_turn = _current_group_turn_epoch(event, core)
+    if defer_epoch > 0 and cur_epoch > defer_epoch and (not turn_id or cur_turn != turn_id):
+        return True
+    try:
+        from .core_reply_followup_guard import _ACTIVE_FOLLOWUP_GUARDS
+        for guard in tuple(_ACTIVE_FOLLOWUP_GUARDS):
+            if guard.has_active_group_turn(event):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _deferred_reaction_staleness_budget(reaction: dict, *, max_staleness_seconds: float | None = None) -> float:
+    """Resolve post-reply staleness budget in seconds (<=0 disables)."""
+    if max_staleness_seconds is not None:
+        try:
+            val = float(max_staleness_seconds)
+            return val if math.isfinite(val) and val > 0 else 0.0
+        except (TypeError, ValueError):
+            return DEFAULT_DEFERRED_REACTION_STALENESS_SECONDS
+    semantic = reaction.get("semantic")
+    if semantic is not None:
+        try:
+            settings = semantic.store.settings()
+            if isinstance(settings, dict) and "reaction_post_reply_staleness_seconds" in settings:
+                raw = float(settings["reaction_post_reply_staleness_seconds"])
+                return raw if math.isfinite(raw) and raw > 0 else 0.0
+        except Exception:
+            pass
+    return DEFAULT_DEFERRED_REACTION_STALENESS_SECONDS
+
+
+def clear_reaction_group_turn_epochs() -> None:
+    """Reset per-group reaction turn epochs (primarily for test isolation)."""
+    _GROUP_TURN_EPOCHS.clear()
 
 
 def _positive_seconds(value, fallback: float) -> float:
@@ -53,6 +164,7 @@ def _reaction_retrieval_timeout_seconds(settings, *, reaction_settings=None) -> 
     if not vision_enabled:
         return max(search_timeout * 3.0, search_budget + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS)
     vision_timeout = _positive_seconds(settings.get("vision_review_timeout_seconds"), search_timeout)
+    engine = str(settings.get("vision_review_engine") or "auto").strip().lower()
     primary = str(settings.get("vision_review_provider") or settings.get("analysis_provider") or "").strip()
     fallback = str(settings.get("vision_review_fallback_provider") or "").strip()
     provider_slots = 2 if (fallback and fallback != primary) else 1
@@ -61,7 +173,14 @@ def _reaction_retrieval_timeout_seconds(settings, *, reaction_settings=None) -> 
         review_attempts = max(1, min(MAX_REVIEW_ATTEMPTS, int(candidate_limit)))
     except (TypeError, ValueError):
         review_attempts = MAX_REVIEW_ATTEMPTS
-    review_budget = vision_timeout * provider_slots * review_attempts
+    review_waves = max(1, math.ceil(review_attempts / float(max(1, CONCURRENT_REVIEW_BATCH_SIZE))))
+    if engine in {"decision_multimodal", "decision_text"}:
+        per_wave_timeout = min(vision_timeout, DECISION_REVIEW_MAX_TIMEOUT_SECONDS)
+        review_budget = per_wave_timeout * review_waves
+    else:
+        # Preserve generous outer ceiling for VLM / auto (which may run Tier-1 decision
+        # and escalate to Tier-2 VLM + fallback across concurrent review waves).
+        review_budget = vision_timeout * provider_slots * review_attempts
     return max(
         search_timeout * 3.0,
         search_budget + review_budget + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS,
@@ -291,6 +410,7 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id, *, preco
         # Kept here so an attempted/deferred turn still has a readable reason;
         # the response observer logs it before any capture can run.
         "reason": reason}
+    _record_group_turn_activity(event, str(turn_id or ""))
     prev_sys_block = core.pop("_reaction_system_instruction", None)
     prompt_text = request.system_prompt or ""
     if isinstance(prev_sys_block, str) and prev_sys_block and prev_sys_block in prompt_text:
@@ -405,6 +525,13 @@ def observe_core_reaction_response(event, response):
             if isinstance(part, Plain):
                 part.text = extract_reply_intent(part.text)[0]
     reaction = core.get("_reaction_reply")
+    _record_group_turn_activity(
+        event,
+        str(
+            (reaction.get("turn_id") if isinstance(reaction, dict) else "")
+            or (core.get("prepared") or {}).get("turn_id", "")
+        ),
+    )
     try:
         if isinstance(reaction, dict) and reaction.get("enabled") and not getattr(response, "tools_call_name", ()):
             resolved_slot = None
@@ -437,6 +564,17 @@ def observe_core_reaction_response(event, response):
             logger.info("[CompanionV2][media] stage=response event_ref=%s media=reaction authored_intent=%s lookup=%s reason=%s",
                         core["prepared"].get("event_ref", "unknown"), authored,
                         bool(reaction.get("intent")), reaction.get("reason", "unset"))
+            # Cancel any speculative prefetch if the model declined or changed intent.
+            if not reaction.get("intent") or reaction.get("reason") == "model_declined":
+                cancel_core_reaction_prefetch(core)
+            # When the model authored an explicit reaction intent, kick off speculative
+            # prefetch immediately so retrieval & review overlap with text/TTS pacing.
+            elif authored and not reaction.get("attempted"):
+                authorize_prefetch = core.get("_authorize_media_prefetch")
+                if callable(authorize_prefetch):
+                    prefetch_core_reaction_image(
+                        event, None, authorize=authorize_prefetch, allow_early=True,
+                    )
     except Exception:
         logger.debug("[CompanionV2][media] reaction observer degraded", exc_info=True)
 
@@ -534,9 +672,13 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
                         delivery_mode=delivery_mode, image_format=settings["reactions_image_format"],
                         reason="prepared", dispatch_state="pending")
         review = payload["items"][0].get("review", {})
-        logger.info("[CompanionV2][media] stage=retrieval event_ref=%s media=reaction state=prepared review=%s review_code=%s",
-                    core["prepared"].get("event_ref", "unknown"), review.get("state", "unknown"),
-                    review.get("code", "none"))
+        logger.info(
+            "[CompanionV2][media] stage=retrieval event_ref=%s media=reaction state=prepared review=%s review_code=%s review_engine=%s",
+            core["prepared"].get("event_ref", "unknown"),
+            review.get("state", "unknown"),
+            review.get("code", "none"),
+            review.get("engine", "none"),
+        )
         return image
     except TaskError as error:
         if core.get("denial_notified"):
@@ -576,6 +718,14 @@ async def prepare_core_reaction_message(event, message, *, authorize, segment_in
         # and send the image after the text send has returned.
         if mode == "separate_after":
             reaction["deferred_after_text"] = True
+            if (
+                "text_sent_monotonic" not in reaction
+                or reaction.pop("_text_sent_monotonic_from_prefetch", False)
+            ):
+                reaction["text_sent_monotonic"] = time.monotonic()
+            epoch = _record_group_turn_activity(event, str(reaction.get("turn_id") or ""))
+            if epoch > 0:
+                reaction["_group_epoch_at_defer"] = epoch
             return message
         # Retrieval can include remote embedding, reranking and visual review.
         # A timeout drops the optional attachment and preserves the primary reply.
@@ -617,7 +767,7 @@ def reaction_delivery_mode(reaction):
     return mode or "separate_after"
 
 
-def prefetch_core_reaction_image(event, message, *, authorize):
+def prefetch_core_reaction_image(event, message, *, authorize, allow_early: bool = False):
     """Prepare a separate-after image while the original reply is being sent."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     reaction = core.get("_reaction_reply") if isinstance(core, dict) else None
@@ -627,7 +777,7 @@ def prefetch_core_reaction_image(event, message, *, authorize):
         return
     getter = getattr(event, "get_result", None)
     result = getter() if callable(getter) else None
-    if getattr(getattr(result, "result_content_type", None), "name", None) != "LLM_RESULT":
+    if not allow_early and getattr(getattr(result, "result_content_type", None), "name", None) != "LLM_RESULT":
         return
     if any(isinstance(part, Image) for chain in (result, message) for part in getattr(chain, "chain", ()) or ()):
         return
@@ -638,6 +788,12 @@ def prefetch_core_reaction_image(event, message, *, authorize):
         return  # A settings read for optional prefetch must not block the primary reply.
 
     # Keep speculative state separate until the real delivery boundary.
+    if "text_sent_monotonic" not in reaction:
+        reaction["text_sent_monotonic"] = time.monotonic()
+        reaction["_text_sent_monotonic_from_prefetch"] = True
+    epoch = _record_group_turn_activity(event, str(reaction.get("turn_id") or ""))
+    if epoch > 0:
+        reaction["_group_epoch_at_defer"] = epoch
     prepared = reaction.copy()
 
     async def retrieve():
@@ -662,14 +818,23 @@ def cancel_core_reaction_prefetch(core):
         task.cancel()
 
 
-async def _consume_prefetch(task, signal):
+async def _consume_prefetch(task, signal, *, timeout: float | None = None):
     interrupt = asyncio.create_task(signal.wait()) if signal is not None else None
     try:
         if interrupt is not None:
-            await asyncio.wait((task, interrupt), return_when=asyncio.FIRST_COMPLETED)
-            if signal.is_set():
+            done, _pending = await asyncio.wait(
+                (task, interrupt),
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if signal.is_set() or task not in done:
                 return None, {}
+            return await task
+        if timeout is not None:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
         return await task
+    except asyncio.TimeoutError:
+        return None, {}
     finally:
         if interrupt is not None:
             interrupt.cancel()
@@ -679,20 +844,150 @@ async def _consume_prefetch(task, signal):
         await asyncio.gather(*pending, return_exceptions=True)
 
 
-async def prepare_deferred_core_reaction_image(event, *, authorize):
-    """Take the prepared image once the primary output has returned."""
+def _resolve_deferred_wait_budget(
+    reaction: dict,
+    *,
+    has_prefetch: bool,
+    max_tail_wait_seconds: float | None = None,
+    max_wait_seconds: float | None = None,
+    clock=time.monotonic,
+) -> float | None:
+    """Compute a bounded tail wait so slow stickers never block turn closure indefinitely."""
+    if max_tail_wait_seconds is not None:
+        tail_cap = _positive_seconds(max_tail_wait_seconds, DEFAULT_POST_TTS_REACTION_TAIL_WAIT_SECONDS)
+    elif reaction.get("post_tts_tail_wait_seconds") is not None:
+        tail_cap = _positive_seconds(
+            reaction.get("post_tts_tail_wait_seconds"),
+            DEFAULT_POST_TTS_REACTION_TAIL_WAIT_SECONDS,
+        )
+    else:
+        tail_cap = DEFAULT_POST_TTS_REACTION_TAIL_WAIT_SECONDS
+
+    if max_wait_seconds is not None:
+        overall_cap = _positive_seconds(max_wait_seconds, DEFAULT_DEFERRED_REACTION_MAX_WAIT_SECONDS)
+    elif reaction.get("deferred_max_wait_seconds") is not None:
+        overall_cap = _positive_seconds(
+            reaction.get("deferred_max_wait_seconds"),
+            DEFAULT_DEFERRED_REACTION_MAX_WAIT_SECONDS,
+        )
+    else:
+        overall_cap = DEFAULT_DEFERRED_REACTION_MAX_WAIT_SECONDS
+
+    voice_done_ts = reaction.get("voice_finished_monotonic")
+    if isinstance(voice_done_ts, (int, float)) and not isinstance(voice_done_ts, bool):
+        since_voice = max(0.0, float(clock()) - float(voice_done_ts))
+        return min(overall_cap, max(0.001, tail_cap - since_voice))
+    if has_prefetch:
+        # Prefetch already overlapped with text/TTS; keep remaining post-TTS tail tightly bounded.
+        return min(tail_cap, overall_cap)
+    return overall_cap
+
+
+async def prepare_deferred_core_reaction_image(
+    event,
+    *,
+    authorize,
+    max_staleness_seconds: float | None = None,
+    max_tail_wait_seconds: float | None = None,
+    max_wait_seconds: float | None = None,
+    clock=time.monotonic,
+):
+    """Take the prepared image once the primary output has returned.
+
+    Cancels stale delayed stickers once elapsed time exceeds the staleness
+    budget (default 18s after main text send) or when a newer group turn has
+    already started/replied in the same group.
+    """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     reaction = core.get("_reaction_reply") if isinstance(core, dict) else None
     if (not isinstance(reaction, dict) or not reaction.get("deferred_after_text")
             or reaction.get("attempted") or not reaction.get("intent")):
         return None
+    event_ref = (core.get("prepared") or {}).get("event_ref", "unknown") if isinstance(core, dict) else "unknown"
+    budget = _deferred_reaction_staleness_budget(reaction, max_staleness_seconds=max_staleness_seconds)
+    anchor_ts = reaction.get("text_sent_monotonic")
+    if type(anchor_ts) not in (int, float):
+        anchor_ts = float(clock())
+        reaction["text_sent_monotonic"] = anchor_ts
     task = reaction.pop("prefetch_task", None)
+
+    async def _cancel_prefetch_task() -> None:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _elapsed_now() -> float:
+        return max(0.0, float(clock()) - float(anchor_ts))
+
+    if _is_deferred_group_reaction_superseded(event, core, reaction):
+        await _cancel_prefetch_task()
+        reaction["attempted"] = True
+        reaction["reason"] = "reaction_superseded_by_newer_turn"
+        logger.info(
+            "[CompanionV2][media] stage=delivery event_ref=%s media=reaction state=cancelled "
+            "reason=reaction_superseded_by_newer_turn elapsed_ms=%d",
+            event_ref,
+            round(_elapsed_now() * 1000),
+        )
+        return None
+
+    elapsed = _elapsed_now()
+    if budget > 0 and elapsed > budget:
+        await _cancel_prefetch_task()
+        reaction["attempted"] = True
+        reaction["reason"] = "reaction_stale_expired"
+        logger.info(
+            "[CompanionV2][media] stage=delivery event_ref=%s media=reaction state=cancelled "
+            "reason=reaction_stale_expired elapsed_ms=%d budget_ms=%d",
+            event_ref,
+            round(elapsed * 1000),
+            round(budget * 1000),
+        )
+        return None
+
+    wait_budget = _resolve_deferred_wait_budget(
+        reaction,
+        has_prefetch=task is not None,
+        max_tail_wait_seconds=max_tail_wait_seconds,
+        max_wait_seconds=max_wait_seconds,
+        clock=clock,
+    )
+    timeout_reason = "reaction_tail_timeout"
+    if budget > 0 and budget - elapsed <= wait_budget:
+        wait_budget = max(0.001, budget - elapsed)
+        timeout_reason = "reaction_stale_expired"
     if task is None:
-        image = await _retrieve_core_reaction_image(event, reaction, authorize=authorize,
-                                                    delivery_mode="separate_after")
+        try:
+            coro = _retrieve_core_reaction_image(
+                event, reaction, authorize=authorize, delivery_mode="separate_after",
+            )
+            image = await asyncio.wait_for(coro, timeout=wait_budget)
+        except asyncio.TimeoutError:
+            reaction["attempted"] = True
+            reaction["reason"] = timeout_reason
+            logger.info(
+                "[CompanionV2][media] stage=delivery event_ref=%s media=reaction state=cancelled "
+                "reason=%s budget_ms=%d",
+                event_ref, timeout_reason,
+                round(float(wait_budget or 0.0) * 1000),
+            )
+            return None
     else:
-        image, prepared = await _consume_prefetch(task, core.get("_private_input_signal"))
+        image, prepared = await _consume_prefetch(
+            task,
+            core.get("_private_input_signal"),
+            timeout=wait_budget,
+        )
         if not prepared:
+            if not reaction.get("attempted"):
+                reaction["attempted"] = True
+                reaction["reason"] = timeout_reason
+                logger.info(
+                    "[CompanionV2][media] stage=delivery event_ref=%s media=reaction state=cancelled "
+                    "reason=%s budget_ms=%d",
+                    event_ref, timeout_reason,
+                    round(float(wait_budget or 0.0) * 1000),
+                )
             return None
         for key in ("attempted", "reason", "payload", "content_hash", "delivery_mode",
                     "image_format", "dispatch_state"):
@@ -700,7 +995,35 @@ async def prepare_deferred_core_reaction_image(event, *, authorize):
                 reaction[key] = prepared[key]
         if image is not None:
             object.__setattr__(image, "_companion_v2_reaction_attachment", reaction)
-    return MessageChain(chain=[image]) if image is not None else None
+
+    if image is None:
+        return None
+
+    if _is_deferred_group_reaction_superseded(event, core, reaction):
+        reaction["attempted"] = True
+        reaction["reason"] = "reaction_superseded_by_newer_turn"
+        logger.info(
+            "[CompanionV2][media] stage=delivery event_ref=%s media=reaction state=cancelled "
+            "reason=reaction_superseded_by_newer_turn elapsed_ms=%d",
+            event_ref,
+            round(_elapsed_now() * 1000),
+        )
+        return None
+
+    elapsed_after = _elapsed_now()
+    if budget > 0 and elapsed_after > budget:
+        reaction["attempted"] = True
+        reaction["reason"] = "reaction_stale_expired"
+        logger.info(
+            "[CompanionV2][media] stage=delivery event_ref=%s media=reaction state=cancelled "
+            "reason=reaction_stale_expired elapsed_ms=%d budget_ms=%d",
+            event_ref,
+            round(elapsed_after * 1000),
+            round(budget * 1000),
+        )
+        return None
+
+    return MessageChain(chain=[image])
 
 
 def observe_core_reaction_returned(event, message, *, submit):
