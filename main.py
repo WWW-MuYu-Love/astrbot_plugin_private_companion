@@ -154,6 +154,7 @@ from companion_v2.conversation import debounce_log
 from .astrbot_host.private_debounce import PrivateDebounce, PrivateDeliveryDedup
 from .astrbot_host.private_reply_decision import PrivateReplyDecision, log_decision as log_private_reply_decision
 from .astrbot_host.group_debounce import (
+    GROUP_DEBOUNCE_SCOPE,
     GroupDebounce,
     GroupHighIntensityQueueConfig,
     apply_group_debounced_merge,
@@ -172,6 +173,7 @@ from .astrbot_host.private_turn_lifecycle import (
 )
 from .astrbot_host.core_reply_steering import is_steering_aborted
 from .astrbot_host.core_reply_followup_guard import (
+    SUPERSEDED_GROUP_REASONS,
     CoreReplyFollowUpGuard,
     event_requires_media_serialization,
 )
@@ -887,6 +889,26 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.info("[CompanionV2] 撤回已清除群聊候选裸图缓存 message_id=%s removed=%d", record.message_id, removed)
         return removed
 
+    async def _filter_group_image_recalls(self, event, entries, sender_id):
+        scope = event.get_extra(GROUP_DEBOUNCE_SCOPE)
+        application = getattr(getattr(self.staging, "session", None), "application", None)
+        recalls = getattr(getattr(application, "messages", None), "recalls", None)
+        if scope is None or recalls is None:
+            return entries
+        kept = []
+        for item in entries:
+            source, text = item[:2]
+            if source is not event and not text.strip() and group_bare_image_attachments(source):
+                mid = str(getattr(source.message_obj, "message_id", "") or "")
+                try:
+                    if await asyncio.to_thread(recalls.recalled, scope, mid, sender_id):
+                        continue
+                except Exception:
+                    logger.warning("[CompanionV2] 群聊补图撤回状态不可用，跳过该图")
+                    continue
+            kept.append(item)
+        return tuple(kept)
+
     async def _resolve_group_debounce_settings(self, event, target):
         """Read this group's live debounce policy (window > role > installation fallback)."""
         resolver = getattr(self.staging, "group_debounce_settings_for_event", None)
@@ -995,7 +1017,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         self._finish_private_turn_lifecycle(event)
         finish_core_reply_tracking(event, log_completion=False)
         if isinstance(prepared, dict):
-            phase = "absorbed" if reason in {"follow_up_captured", "multitarget_batched"} else "failed"
+            phase = ("absorbed" if reason in {"follow_up_captured", "multitarget_batched", *SUPERSEDED_GROUP_REASONS}
+                     else "failed")
             self._observe_core_phase(prepared, phase)
         restore_core_reply_event(event)
         finish_core_reply_presence(event, force=True)
@@ -1127,7 +1150,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 or getattr(event, "_has_send_oper", False)):
             return
         outcome = await self._enter_core_reply_followup_guard(event, event_ref=event_ref, channel=channel)
-        if outcome.get("reason") in {"closed", "multitarget_batched", "recalled"}:
+        if outcome.get("reason") in {"closed", "multitarget_batched", "recalled", *SUPERSEDED_GROUP_REASONS}:
             suppress_default_reply(event)
 
     @staticmethod
@@ -2845,6 +2868,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     ):
                         self._clear_private_held_images_for_target(target)
                         self._clear_session_outbound_images_for_reset(target=target, event=event)
+                        reset_guard = getattr(self, "_core_followup_guard", None)
+                        reset_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+                        if reset_guard is not None and reset_umo:
+                            reset_guard.clear_group_turn_ledger(reset_umo)
                     logger.info("[CompanionV2] 全部重置由专用流程处理 event_ref=%s", event_ref)
                 return
             # 答疑确认/取消走确定性直发快路径，免去 LLM 与 TTS 往返。
@@ -2938,6 +2965,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         prewarm_bundle=rollback.prewarm_bundle,
                     )
                     if debounce_pending is not None:
+                        debounce_pending.pending.rollback_source = rollback.aborted_event
                         debounce_manager = candidate_manager
             if debounce_pending is None:
                 debounce_pending = candidate_manager.reserve(
@@ -2948,6 +2976,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
                 if debounce_pending is not None:
                     debounce_manager = candidate_manager
+            if debounce_pending is not None and debounce_pending.pending.rollback_source is not None:
+                # Later follow-ups can take ownership of the same rollback reservation.
+                from .astrbot_host.extension_bus import extension_bus_for
+                bus = extension_bus_for(getattr(self, "context", None))
+                if bus is not None:
+                    bus.inherit_rollback_extras(debounce_pending.pending.rollback_source, event)
         if channel == "private" and debounce_pending is None and isinstance(target_key, str) and target_key:
             existing_debounce = getattr(self, "_private_debounce", None)
             if isinstance(existing_debounce, PrivateDebounce):
@@ -2993,6 +3027,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         group_target = ""
         group_sender = ""
         if channel == "group":
+            early_guard = getattr(self, "_core_followup_guard", None)
+            early_superseded = early_guard.superseded_group_reason(event) if early_guard is not None else ""
+            if early_superseded:
+                suppress_default_reply(event)
+                logger.info("[CompanionV2] 群聊迟到被动消息已被后续轮次覆盖，静默跳过 event_ref=%s reason=%s",
+                            event_ref, early_superseded)
+                return
             group_target = str(getattr(target, "target_id", "") or "")
             try:
                 group_route = group_event_route(event)
@@ -3034,6 +3075,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         else:
                             account_id = group_route.account_id
                     group_route_account_id = group_route.account_id if group_route is not None else None
+                    if group_debounce_manager.append_mention_images(group_target, group_sender, event):
+                        cache = getattr(self, "_recent_bare_image_cache_store", None)
+                        if cache is not None:
+                            cache.evict_message(group_route.event_id, group_target=group_target)
+                        suppress_default_reply(event)
+                        return
                     bare_image_wait_enabled = False
                     if resolved_group_policy.settings is not None:
                         bare_plan = group_debounce_manager.plan_situational_wait(
@@ -3054,6 +3101,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         )
                     ):
                         mention_account_id = group_route_account_id
+                    from .astrbot_host.group_admission import group_trigger_facts
+                    explicit_mention = bool(group_sender and group_route_account_id
+                                            and group_trigger_facts(event, group_route_account_id)["mentioned"])
+                    standalone_mention = explicit_mention and mention_account_id is None
+                    if explicit_mention:
+                        mention_account_id = group_route_account_id
                     group_input = group_debounce_text(event, account_id=mention_account_id) if group_sender else None
                     group_bare_image_input = None
                     if group_input is None and bare_image_wait_enabled and group_sender:
@@ -3065,12 +3118,17 @@ class PrivateCompanionV2StagingPlugin(Star):
                     group_debounce_manager.observe(
                         group_target,
                         group_sender,
-                        eligible=group_eligible,
+                        eligible=group_eligible and not (standalone_mention and group_input is not None),
                         event_id=event_ref,
                         policy=resolved_group_policy.policy,
                         high_intensity=high_intensity,
                     )
-                    if group_input is not None or group_bare_image_input is not None:
+                    if standalone_mention and group_input is not None:
+                        group_text, group_addressed = group_input
+                        group_pending = group_debounce_manager.reserve_mention(
+                            group_target, group_sender, event, group_text, resolved_group_policy.policy,
+                        )
+                    elif group_input is not None or group_bare_image_input is not None:
                         if group_input is not None:
                             group_text, group_addressed = group_input
                             group_attachments = ()
@@ -3080,17 +3138,14 @@ class PrivateCompanionV2StagingPlugin(Star):
                             group_text = ""
                             is_bare_image_turn = True
                         priority = int(group_addressed)
-                        urgency_account_id = mention_account_id or group_route_account_id
-                        if group_addressed and urgency_account_id is not None and group_text:
-                            from .astrbot_host.group_admission import group_trigger_facts
+                        if explicit_mention and group_text:
                             from .astrbot_host.turn_intent_router import get_event_turn_intent_bundle
                             from companion_v2.role_work.life.rest_gate import group_sleep_wake_urgency
-                            if group_trigger_facts(event, urgency_account_id)["mentioned"]:
-                                urgency, _reason = group_sleep_wake_urgency(
-                                    group_text, turn_intent_bundle=get_event_turn_intent_bundle(event),
-                                )
-                                if urgency >= 100:
-                                    priority = 2
+                            urgency, _reason = group_sleep_wake_urgency(
+                                group_text, turn_intent_bundle=get_event_turn_intent_bundle(event),
+                            )
+                            if urgency >= 100:
+                                priority = 2
                         group_pending = group_debounce_manager.reserve_group(
                             group_target,
                             group_sender,
@@ -3104,6 +3159,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                             is_bare_image=is_bare_image_turn,
                             settings=resolved_group_policy.settings,
                         )
+                    if group_pending is not None and explicit_mention and group_input is not None:
+                        group_debounce_manager.open_mention_window(group_pending, event)
             if group_pending is not None:
                 try:
                     status = await group_debounce_manager.wait_for_quiet(group_pending, event)
@@ -3128,6 +3185,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                     group_debounced_entries = tuple(
                         item for item in group_debounced_entries if not group_courtesy_reason(item[0])
                     )
+                    if group_addressed and group_pending.pending.attachments:
+                        group_debounced_entries = await self._filter_group_image_recalls(
+                            event, group_debounced_entries, group_sender,
+                        )
                     merge_account_id = (
                         mention_account_id
                         or (group_route.account_id if group_route is not None else None)
@@ -3149,10 +3210,20 @@ class PrivateCompanionV2StagingPlugin(Star):
                             suppress_default_reply(event)
                             logger.warning("[CompanionV2] 群聊连续输入合并失败 target=%s", group_target)
                             return
+                        if group_pending.pending.attachments:
+                            from .astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+                            event.set_extra(TURN_INTENT_BUNDLE_EXTRA, None)
                         logger.info("[CompanionV2] 群聊连续输入合并 target=%s count=%d",
                                     group_target, len(group_owner_entries))
         group_admission = None
         if channel == "group":
+            followup_guard = getattr(self, "_core_followup_guard", None)
+            superseded = followup_guard.superseded_group_reason(event) if followup_guard is not None else ""
+            if superseded:
+                suppress_default_reply(event)
+                logger.info("[CompanionV2] 群聊迟到被动消息已被后续轮次覆盖，静默跳过 event_ref=%s reason=%s",
+                            event_ref, superseded)
+                return
             try:
                 candidate_kwargs = {}
                 if group_debounced_entries and len(group_debounced_entries) > 1:
@@ -3206,6 +3277,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                             event_ref, group_admission.get("reason") or "role_choice",
                             bool(group_admission.get("mentioned")))
                 return
+            if (group_admission.get("mentioned")
+                    or (group_admission.get("trigger_facts") or {}).get("quoted_bot")):
+                self._core_reply_followup_guard().record_group_turn(event)
             image_cache = getattr(self, "_recent_bare_image_cache_store", None)
             if image_cache is not None:
                 from .astrbot_host.group_debounce import is_bare_image_followup
@@ -3732,10 +3806,22 @@ class PrivateCompanionV2StagingPlugin(Star):
                             "post_reply_sticker_probability",
                             "post_reply_sticker_placement_mode",
                             "post_reply_sticker_context_borrow_enabled",
+                            "post_reply_sticker_aesthetic_gate_enabled",
+                            "post_reply_sticker_aesthetic_min_alignment",
                         ):
                             if key in runtime_cfg:
                                 sticker_cfg[key] = runtime_cfg[key]
                         prepared["post_reply_sticker_settings"] = sticker_cfg
+                    if runtime_cfg.get("group_banter_fast_path_enabled") is True:
+                        banter_cfg = {"group_banter_fast_path_enabled": True}
+                        for key in (
+                            "group_banter_fast_path_provider_id",
+                            "group_banter_fast_path_thinking_mode",
+                            "group_banter_fast_path_max_turns",
+                        ):
+                            if key in runtime_cfg:
+                                banter_cfg[key] = runtime_cfg[key]
+                        prepared["group_banter_fast_path_config"] = banter_cfg
             delivery_callbacks = self._core_reply_delivery_callbacks(event, prepared, target=target)
             prepare_core_reply_event(
                 event, prepared, owner=self._core_reply_owner_token(),
@@ -3798,6 +3884,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                                 event_ref, prepared.get("turn_id"), action, closing.get("reason"))
                 return
             prepare_core_reply_streaming_boundary(event)
+            if channel == "group":
+                self._core_reply_followup_guard().record_group_turn(event)
             if (channel == "group"
                     and (prepared.get("group_trigger") or {}).get("bare_mention")
                     and not str(getattr(event, "message_str", "") or "").strip()):
@@ -3860,8 +3948,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 event, event_ref=event_ref, channel=channel, prepared=prepared,
                 defer_text_behind_active=defer_text_behind_active)
             guard_reason = guard_outcome.get("reason")
-            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter"}:
-                if guard_reason in {"closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter"}:
+            skipped_reasons = {"closed", "multitarget_batched", "recalled", "duplicate_image_ref",
+                               "folded_into_queued_waiter", "stale_followup_expired", *SUPERSEDED_GROUP_REASONS}
+            if guard_reason == "stopped" or guard_reason in skipped_reasons:
+                if guard_reason in skipped_reasons:
                     suppress_default_reply(event)
                 if guard_reason == "recalled":
                     suppress_recalled_turn_history(event)
@@ -4339,15 +4429,20 @@ class PrivateCompanionV2StagingPlugin(Star):
                             submit=getattr(observer, "submit", None), now=self.staging.now)
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心回复统计暂不可用，继续回复 error_type=%s", type(error).__name__)
-            from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
-            inject_dsh_tools(
-                getattr(self, "_dsh_tasks", None),
-                event,
-                req,
-                prefetched=unwrap_prefetch(prefetched.dsh_tools),
-            )
-            from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
-            inject_qq_emoji_react_tool(event, req, config=getattr(self, "config", None))
+            from .astrbot_host.core_reply_perception import is_group_banter_zero_tool_mode
+            if not is_group_banter_zero_tool_mode(event):
+                from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
+                inject_dsh_tools(
+                    getattr(self, "_dsh_tasks", None),
+                    event,
+                    req,
+                    prefetched=unwrap_prefetch(prefetched.dsh_tools),
+                )
+                if getattr(getattr(event, "platform_meta", None), "name", None) == "discord":
+                    from .astrbot_host.discord_reaction import inject_discord_reaction
+                    inject_discord_reaction(event, req)
+                from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
+                inject_qq_emoji_react_tool(event, req, config=getattr(self, "config", None))
             from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
             inject_pre_reply_reaction_turn_note(event, req)
             from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names
@@ -4636,6 +4731,124 @@ class PrivateCompanionV2StagingPlugin(Star):
                                                      application, context, settings,
                                                      question=question, fetch_errors=fetch_errors)
 
+    @staticmethod
+    def _extract_core_reply_event_videos(event, *, include_quoted: bool = True):
+        """当核心未产出文本视频占位符时，直接从事件消息段及引用链回退提取视频来源。"""
+        from pathlib import Path
+        from urllib.parse import urlparse
+        from urllib.request import url2pathname
+        from .astrbot_host.core_reply_video_sources import _EXCLUDED_VIDEO_FILE_SUFFIXES, file_is_video
+        root_parts = getattr(getattr(event, "message_obj", None), "message", None)
+        if not isinstance(root_parts, (list, tuple)) or not root_parts:
+            return ()
+
+        def _normalize_local_path(raw):
+            if not isinstance(raw, str):
+                return ""
+            text = raw.strip()
+            if not text or text.startswith(("http://", "https://", "base64://", "data:")):
+                return ""
+            if text.startswith("file://"):
+                parsed = urlparse(text)
+                if parsed.netloc not in ("", "localhost"):
+                    return ""
+                text = url2pathname(parsed.path)
+            if "://" in text or text.replace("\\", "/").startswith("//"):
+                return ""
+            return text
+
+        def _looks_like_filesystem_path(raw):
+            if not isinstance(raw, str):
+                return False
+            text = raw.strip()
+            if not text:
+                return False
+            return (
+                text.startswith("file://")
+                or "/" in text
+                or "\\" in text
+                or (len(text) >= 2 and text[1] == ":" and text[0].isalpha())
+            )
+
+        def _suffix_of(candidate):
+            if not isinstance(candidate, str) or not candidate.strip() or candidate.startswith(("base64://", "data:")):
+                return ""
+            parsed = urlparse(candidate.strip()).path if "://" in candidate else candidate.strip()
+            return Path(parsed).suffix.lower()
+
+        found = []
+        seen_ids = set()
+        seen_sources = set()
+
+        def visit(items, depth=0):
+            if depth > 4 or not isinstance(items, (list, tuple)):
+                return
+            for part in items:
+                part_id = id(part)
+                if part_id in seen_ids:
+                    continue
+                seen_ids.add(part_id)
+                kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+                if include_quoted and kind == "Reply":
+                    visit(getattr(part, "chain", None), depth + 1)
+                    continue
+                is_video = (kind == "Video")
+                is_video_file = (kind == "File" and file_is_video(part))
+                if not (is_video or is_video_file):
+                    continue
+                raw_file = (
+                    getattr(part, "file_", None)
+                    if (is_video_file and hasattr(part, "file_"))
+                    else getattr(part, "file", None)
+                )
+                raw_path = getattr(part, "path", None)
+                raw_url = getattr(part, "url", None)
+                raw_name = getattr(part, "name", None)
+                if any(_suffix_of(cand) in _EXCLUDED_VIDEO_FILE_SUFFIXES for cand in (raw_name, raw_path, raw_file, raw_url)):
+                    continue
+
+                remote_url = ""
+                for cand in (raw_url, raw_file, raw_path):
+                    if isinstance(cand, str) and cand.strip().startswith(("http://", "https://")):
+                        remote_url = cand.strip()
+                        break
+
+                location = ""
+                value = ""
+                fallback_ref = ""
+                if isinstance(raw_file, str) and raw_file.strip().startswith("base64://"):
+                    location = "base64"
+                    value = raw_file.strip()
+                else:
+                    local_path = _normalize_local_path(raw_path)
+                    local_file = _normalize_local_path(raw_file)
+                    if local_path:
+                        location = "path"
+                        value = local_path
+                        fallback_ref = remote_url
+                    elif local_file and (not remote_url or _looks_like_filesystem_path(raw_file)):
+                        location = "path"
+                        value = local_file
+                        fallback_ref = remote_url
+                    elif remote_url:
+                        location = "ref"
+                        value = remote_url
+                if not value:
+                    continue
+                dedup_key = ("ref", fallback_ref) if fallback_ref else (location, value)
+                if dedup_key in seen_sources:
+                    continue
+                seen_sources.add(dedup_key)
+                name = ""
+                for cand in (raw_name, raw_path, raw_file, raw_url):
+                    if isinstance(cand, str) and cand.strip() and not cand.strip().startswith(("base64://", "data:")):
+                        name = cand.strip()
+                        break
+                found.append((location, value, fallback_ref, name))
+
+        visit(root_parts)
+        return tuple(found)
+
     async def _attach_core_reply_current_videos(self, event, request):
         """Supply current or quoted host-resolved / remote ref videos to the core chat request."""
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -4660,43 +4873,90 @@ class PrivateCompanionV2StagingPlugin(Star):
             return
         include_quoted = bool(settings.get("video_understanding_quoted_enabled", True))
         placeholders = video_placeholders(request, include_quoted=include_quoted)
-        if not placeholders:
+        fallback_items = () if placeholders else self._extract_core_reply_event_videos(
+            event, include_quoted=include_quoted,
+        )
+        if not placeholders and not fallback_items:
             return
         from pathlib import Path
         from urllib.parse import urlparse
+        from companion_v2.adapters.astrbot.native import NativeVideoLocator
         from companion_v2.conversation.media.video.models import MAX_VIDEOS
         from .astrbot_host.video.fusion import MAX_CORE_VIDEO_DOWNLOAD_BYTES
         from .astrbot_host.video.loader import (
-            fetch_placeholder_ref_video_bytes, read_host_resolved_video_bytes)
+            fetch_native_video_bytes, fetch_placeholder_ref_video_bytes,
+            read_host_resolved_video_bytes)
         from .astrbot_host.video.openai_compat_video import sanitize_video_error
 
         originals = []
         fetch_errors = []
-        for position, item in enumerate(placeholders[:MAX_VIDEOS]):
-            parsed_name = item.name or (urlparse(item.value).path if "://" in item.value else item.value)
-            suffix = (Path(parsed_name).suffix or ".mp4").lower()
-            try:
-                if item.location == "path":
-                    raw = await self._call_video_loader_with_budget(
-                        read_host_resolved_video_bytes,
-                        item.value,
-                        maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
-                    )
-                else:
-                    raw = await fetch_placeholder_ref_video_bytes(
-                        item.value, maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES)
-                originals.append((position, raw, suffix, item))
-            except Exception as error:
-                logger.warning("[CompanionV2] 当前视频读取失败 event_ref=%s position=%s code=%s",
-                               prepared.get("event_ref"), position,
-                               getattr(error, "code", type(error).__name__))
-                fetch_errors.append((position + 1, item, sanitize_video_error(error)))
-        for index, placeholder_obj in enumerate(placeholders[MAX_VIDEOS:], MAX_VIDEOS + 1):
-            label = placeholder_obj.name or f"视频{index}"
-            neutralize_video_placeholder(
-                placeholder_obj.part,
-                f"[视频 {label} 超出单轮理解数量上限（最多 {MAX_VIDEOS} 个），已跳过读取，请勿自行抓取外部链接。]",
-            )
+        if placeholders:
+            for position, item in enumerate(placeholders[:MAX_VIDEOS]):
+                parsed_name = item.name or (urlparse(item.value).path if "://" in item.value else item.value)
+                suffix = (Path(parsed_name).suffix or ".mp4").lower()
+                try:
+                    if item.location == "path":
+                        raw = await self._call_video_loader_with_budget(
+                            read_host_resolved_video_bytes,
+                            item.value,
+                            maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                        )
+                    else:
+                        raw = await self._call_video_loader_with_budget(
+                            fetch_placeholder_ref_video_bytes, item.value,
+                            maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                        )
+                    originals.append((position, raw, suffix, item))
+                except Exception as error:
+                    logger.warning("[CompanionV2] 当前视频读取失败 event_ref=%s position=%s code=%s",
+                                   prepared.get("event_ref"), position,
+                                   getattr(error, "code", type(error).__name__))
+                    fetch_errors.append((position + 1, item, sanitize_video_error(error)))
+            for index, placeholder_obj in enumerate(placeholders[MAX_VIDEOS:], MAX_VIDEOS + 1):
+                label = placeholder_obj.name or f"视频{index}"
+                neutralize_video_placeholder(
+                    placeholder_obj.part,
+                    f"[视频 {label} 超出单轮理解数量上限（最多 {MAX_VIDEOS} 个），已跳过读取，请勿自行抓取外部链接。]",
+                )
+        else:
+            for position, (location, value, fallback_ref, name) in enumerate(fallback_items[:MAX_VIDEOS]):
+                parsed_name = name or (urlparse(value).path if "://" in value else value)
+                suffix = (Path(parsed_name).suffix or ".mp4").lower()
+                try:
+                    if location == "base64":
+                        raw = await self._call_video_loader_with_budget(
+                            fetch_native_video_bytes,
+                            NativeVideoLocator(position, value),
+                            maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                        )
+                    elif location == "path":
+                        try:
+                            raw = await self._call_video_loader_with_budget(
+                                read_host_resolved_video_bytes,
+                                value,
+                                maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                            )
+                        except Exception as path_error:
+                            if fallback_ref and getattr(path_error, "code", None) == "host_video_location_invalid":
+                                raw = await self._call_video_loader_with_budget(
+                                    fetch_placeholder_ref_video_bytes,
+                                    fallback_ref,
+                                    maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                                )
+                            else:
+                                raise
+                    else:
+                        raw = await self._call_video_loader_with_budget(
+                            fetch_placeholder_ref_video_bytes,
+                            value,
+                            maximum_bytes=MAX_CORE_VIDEO_DOWNLOAD_BYTES,
+                        )
+                    originals.append((position, raw, suffix, None))
+                except Exception as error:
+                    logger.warning("[CompanionV2] 事件视频回退读取失败 event_ref=%s position=%s code=%s",
+                                   prepared.get("event_ref"), position,
+                                   getattr(error, "code", type(error).__name__))
+                    fetch_errors.append((position + 1, None, sanitize_video_error(error)))
         question = extract_video_question(event, request, prepared)
         await self._attach_core_reply_video_material(event, prepared, request, originals,
                                                      application, context, settings,
@@ -4987,6 +5247,16 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_llm_request(priority=-1000002)
     async def stabilize_companion_request_tool_order(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
+            return
+        from .astrbot_host.core_reply_perception import is_group_banter_zero_tool_mode
+
+        if is_group_banter_zero_tool_mode(event):
+            if hasattr(req, "func_tool"):
+                req.func_tool = None
+            raw_prompt = getattr(req, "system_prompt", None)
+            if isinstance(raw_prompt, str) and raw_prompt:
+                from companion_v2.conversation.group_banter_fast_path import strip_banter_tool_prompt_blocks
+                req.system_prompt = strip_banter_tool_prompt_blocks(raw_prompt)
             return
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
 
@@ -5515,6 +5785,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 except Exception:
                     pass
             self._clear_session_outbound_images_for_reset(target=reset_target, event=event)
+            reset_guard = getattr(self, "_core_followup_guard", None)
+            reset_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+            if reset_guard is not None and reset_umo:
+                reset_guard.clear_group_turn_ledger(reset_umo)
             kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
             if kv_guard is not None:
                 from .astrbot_host.kv_prefix_drift_guard import forget_core_request_kv_prefix_window
@@ -5522,11 +5796,14 @@ class PrivateCompanionV2StagingPlugin(Star):
             compaction_rt = getattr(self, "_core_wire_compaction_runtime", None)
             if compaction_rt is not None:
                 umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-                if umo and hasattr(compaction_rt, "handle_store") and callable(getattr(compaction_rt.handle_store, "clear_scope", None)):
+                if umo:
+                    discard_scope = getattr(compaction_rt, "discard_scope", None)
+                    if callable(discard_scope):
+                        discard_scope(umo)
                     try:
-                        compaction_rt.handle_store.clear_scope(umo, prefix_match=True)
-                    except Exception:
-                        pass
+                        await asyncio.to_thread(compaction_rt.handle_store.clear_scope, umo, prefix_match=True)
+                    except Exception as error:
+                        logger.warning("[CompanionV2] 工具结果清理失败 error_type=%s", type(error).__name__)
             logger.info("[CompanionV2] 窗口临时上下文已清理")
 
     async def terminate(self) -> None:
@@ -5550,6 +5827,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 pass
             except Exception as error:
                 logger.warning("[CompanionV2] %s停机清理失败 error_type=%s", label, type(error).__name__)
+
+        compaction = getattr(self, "_core_wire_compaction_runtime", None)
+        if compaction is not None:
+            await _run_cleanup("历史压缩", compaction.shutdown_warm_compaction)
 
         dsh_tasks = getattr(self, "_dsh_tasks", None)
         self._dsh_tasks = None
