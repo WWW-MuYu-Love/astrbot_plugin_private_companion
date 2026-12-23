@@ -123,6 +123,22 @@ LAYA_RUNTIME_SPECS = {
         None,
         False,
     ),
+    "post_reply_sticker_aesthetic_gate_enabled": (
+        "runtime",
+        "post_reply_sticker_aesthetic_gate_enabled",
+        "bool",
+        None,
+        None,
+        True,
+    ),
+    "post_reply_sticker_aesthetic_min_alignment": (
+        "runtime",
+        "post_reply_sticker_aesthetic_min_alignment",
+        "unit",
+        0.0,
+        1.0,
+        0.32,
+    ),
     "semantic_debounce_maximum_wait_ms": ("private_debounce_semantic", "maximum_wait_ms", "int", 10, 120000, 15000),
     "semantic_debounce_threshold": ("private_debounce_semantic", "threshold", "open_unit", 0.0, 1.0, 0.8),
     "semantic_debounce_inference_timeout_ms": ("private_debounce_semantic", "inference_timeout_ms", "int", 10, 10000, 1500),
@@ -144,16 +160,81 @@ MODEL_RUNTIME_SPECS = {
     "async_subagent_timeout_seconds": ("runtime", "async_subagent_timeout_seconds", "int", 15, 600, 180),
     "async_subagent_max_steps": ("runtime", "async_subagent_max_steps", "int", 1, 20, 8),
 }
-MODEL_RUNTIME_FIELDS = frozenset(MODEL_RUNTIME_SPECS)
+GROUP_BANTER_FAST_PATH_SPECS = {
+    "group_banter_fast_path_enabled": ("runtime", "group_banter_fast_path_enabled", "bool", None, None, False),
+    "group_banter_fast_path_provider_id": ("runtime", "group_banter_fast_path_provider_id", "str", 0, 256, ""),
+    "group_banter_fast_path_thinking_mode": (
+        "runtime",
+        "group_banter_fast_path_thinking_mode",
+        "enum",
+        ("inherit", "low", "minimal", "off"),
+        None,
+        "inherit",
+    ),
+    "group_banter_fast_path_max_turns": ("runtime", "group_banter_fast_path_max_turns", "int", 12, 60, 30),
+}
+KV_HISTORY_COMPACTION_SPECS = {
+    "kv_history_compaction_enabled": ("runtime", "kv_history_compaction_enabled", "bool", None, None, False),
+    "kv_history_compaction_private_enabled": ("runtime", "kv_history_compaction_private_enabled", "bool", None, None, False),
+    "kv_history_compaction_group_enabled": ("runtime", "kv_history_compaction_group_enabled", "bool", None, None, False),
+    "kv_history_compaction_mode": ("runtime", "kv_history_compaction_mode", "enum", ("warm_llm", "extractive"), None, "warm_llm"),
+    "kv_history_compaction_trigger_ratio": ("runtime", "kv_history_compaction_trigger_ratio", "unit", 0.3, 0.95, 0.75),
+    "kv_history_compaction_provider_id": ("runtime", "kv_history_compaction_provider_id", "str", 0, 256, ""),
+    "kv_history_compaction_timeout_seconds": ("runtime", "kv_history_compaction_timeout_seconds", "unit", 5.0, 180.0, 45.0),
+    "kv_history_compaction_private_max_messages": ("runtime", "kv_history_compaction_private_max_messages", "int", 0, 2000, 0),
+    "kv_history_compaction_private_max_chars": ("runtime", "kv_history_compaction_private_max_chars", "int", 0, 4_000_000, 0),
+    "kv_history_compaction_group_max_messages": ("runtime", "kv_history_compaction_group_max_messages", "int", 0, 2000, 0),
+    "kv_history_compaction_group_max_chars": ("runtime", "kv_history_compaction_group_max_chars", "int", 0, 4_000_000, 0),
+    "kv_history_compaction_max_messages": ("runtime", "kv_history_compaction_max_messages", "int", 2, 500, 40),
+    "kv_history_compaction_max_chars": ("runtime", "kv_history_compaction_max_chars", "int", 500, 500_000, 24000),
+    "kv_history_compaction_step_ratio": ("runtime", "kv_history_compaction_step_ratio", "unit", 0.05, 0.80, 0.20),
+}
+_KV_COMPACTION_SCOPE_KEYS = (
+    "kv_history_compaction_group_enabled",
+    "kv_history_compaction_private_enabled",
+)
+
+# Smart Upgrade exposes a subset of the same controls as the dedicated editors.
+MODEL_RUNTIME_SPECS.update({
+    name: GROUP_BANTER_FAST_PATH_SPECS[name] for name in (
+        "group_banter_fast_path_enabled", "group_banter_fast_path_thinking_mode", "group_banter_fast_path_max_turns",
+    )
+})
+MODEL_RUNTIME_SPECS.update({
+    name: KV_HISTORY_COMPACTION_SPECS[name] for name in (
+        *_KV_COMPACTION_SCOPE_KEYS, "kv_history_compaction_mode", "kv_history_compaction_trigger_ratio",
+    )
+})
+_KV_MASTER = "kv_history_compaction_enabled"
+_MODEL_EDIT_SPECS = {**MODEL_RUNTIME_SPECS, _KV_MASTER: KV_HISTORY_COMPACTION_SPECS[_KV_MASTER]}
+_RUNTIME_EDITORS = {
+    "model_runtime": _MODEL_EDIT_SPECS,
+    "group_banter_fast_path": GROUP_BANTER_FAST_PATH_SPECS,
+    "kv_history_compaction": KV_HISTORY_COMPACTION_SPECS,
+}
 RESETTABLE_HOST_GROUPS = frozenset((
     "voice",
     "poke",
     "group_tool_budget",
+    "group_banter_fast_path",
+    "kv_history_compaction",
     "qq_pre_reply_reaction",
     "qq_emoji_react",
     "laya_runtime",
     "model_runtime",
 ))
+
+
+def _sync_kv_compaction_master_flag(candidate, *, touched_fields, explicit_master=False):
+    """Keep legacy ``kv_history_compaction_enabled`` aligned with private/group toggles."""
+    if explicit_master or touched_fields.isdisjoint(_KV_COMPACTION_SCOPE_KEYS):
+        return
+    runtime_section = candidate.setdefault("runtime", {})
+    if type(runtime_section) is not dict:
+        raise TaskError("host_options_invalid", "the runtime settings section has an invalid shape")
+    group_on = runtime_section.get("kv_history_compaction_group_enabled") is True
+    private_on = runtime_section.get("kv_history_compaction_private_enabled") is True
+    runtime_section["kv_history_compaction_enabled"] = bool(group_on or private_on)
 
 
 _POKE_POLICY_FIELDS = frozenset(f.name for f in dataclass_fields(PokePolicy))
@@ -217,6 +298,8 @@ def _laya_runtime_value_ok(kind, value, low, high):
         return type(value) is str and value in low
     if kind == "int":
         return type(value) is int and low <= value <= high
+    if kind == "str":
+        return type(value) is str and low <= len(value) <= high
     if type(value) not in (int, float) or not isfinite(value):
         return False
     return (low < value <= high) if kind == "open_unit" else (low <= value <= high)
@@ -229,7 +312,7 @@ def _laya_runtime_view(config):
 
 def _model_runtime_view(config):
     """Read model & runtime knobs exposed to Smart Upgrade and host options."""
-    return _spec_runtime_view(config, MODEL_RUNTIME_SPECS)
+    return _spec_runtime_view(config, _MODEL_EDIT_SPECS)
 
 
 def _apply_live_semantic_debounce(controller):
@@ -286,6 +369,8 @@ class HostOptionsWebAPI:
                 (PREFIX + "/poke", self.poke, ["POST"], "Save received-poke replies"),
                 (PREFIX + "/forward_intake", self.forward_intake, ["POST"], "Save forward intake limits"),
                 (PREFIX + "/group_tool_budget", self.group_tool_budget, ["POST"], "Save group tool step cap"),
+                (PREFIX + "/group_banter_fast_path", self.group_banter_fast_path, ["POST"],
+                 "Save group banter fast-path settings"),
                 (PREFIX + "/qq_pre_reply_reaction", self.qq_pre_reply_reaction, ["POST"],
                  "Save QQ pre-reply reaction settings"),
                 (PREFIX + "/qq_emoji_react", self.qq_emoji_react, ["POST"],
@@ -294,6 +379,8 @@ class HostOptionsWebAPI:
                  "Save Laya Control Center runtime thresholds"),
                 (PREFIX + "/model_runtime", self.model_runtime, ["POST"],
                  "Save model and runtime defaults"),
+                (PREFIX + "/kv_history_compaction", self.kv_history_compaction, ["POST"],
+                 "Save KV-cache warm history compaction settings"),
                 (PREFIX + "/balance", self.balance_status, ["GET"], "Read service balance source status"),
                 (PREFIX + "/balance", self.balance, ["POST"], "Save service balance source"),
                 (PREFIX + "/balance/test", self.balance_test, ["POST"], "Test a service balance source"),
@@ -424,14 +511,18 @@ class HostOptionsWebAPI:
         qq_emoji_react = read_qq_emoji_react_settings({"qq_emoji_react": raw_qq_emoji_react})
         laya_runtime = _laya_runtime_view(config)
         model_runtime = _model_runtime_view(config)
+        group_banter_fast_path = _spec_runtime_view(config, GROUP_BANTER_FAST_PATH_SPECS)
+        kv_history_compaction = _spec_runtime_view(config, KV_HISTORY_COMPACTION_SPECS)
         overrides = {
             "voice": sorted(VOICE_FIELDS.intersection(voice_config)),
             "poke": sorted(POKE_FIELDS.intersection(raw_poke)),
             "qq_pre_reply_reaction": sorted(QQ_REACTION_FIELDS.intersection(raw_qq_reaction)),
             "qq_emoji_react": sorted(QQ_EMOJI_REACT_FIELDS.intersection(raw_qq_emoji_react)),
             "group_tool_budget": sorted(GROUP_TOOL_BUDGET_FIELDS.intersection(runtime_config)),
+            "group_banter_fast_path": _spec_override_fields(config, GROUP_BANTER_FAST_PATH_SPECS),
+            "kv_history_compaction": _spec_override_fields(config, KV_HISTORY_COMPACTION_SPECS),
             "laya_runtime": _spec_override_fields(config, LAYA_RUNTIME_SPECS),
-            "model_runtime": _spec_override_fields(config, MODEL_RUNTIME_SPECS),
+            "model_runtime": _spec_override_fields(config, _MODEL_EDIT_SPECS),
         }
         raw_dsh = config.get("dsh_tasks")
         dsh_tasks = {"enabled": isinstance(raw_dsh, dict) and raw_dsh.get("enabled") is True}
@@ -475,11 +566,13 @@ class HostOptionsWebAPI:
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
                 "group_tool_budget": group_tool_budget,
+                "group_banter_fast_path": group_banter_fast_path,
                 "qq_pre_reply_reaction": qq_pre_reply_reaction,
                 "qq_emoji_react": qq_emoji_react,
                 "service_balance": balance,
                 "laya_runtime": laya_runtime,
                 "model_runtime": model_runtime,
+                "kv_history_compaction": kv_history_compaction,
                 "dsh_tasks": dsh_tasks,
                 "forward_bounds": {"max_forwards": MAX_FORWARDS, "max_nodes": MAX_NODES, "max_depth": MAX_DEPTH},
                 "override_fields": overrides,
@@ -489,6 +582,12 @@ class HostOptionsWebAPI:
                                 "forward_intake": digest([installation_id, "forward_intake", forward_intake]),
                                 "group_tool_budget": digest([installation_id, "group_tool_budget", group_tool_budget,
                                                              overrides["group_tool_budget"]]),
+                                "group_banter_fast_path": digest([installation_id, "group_banter_fast_path",
+                                                                  group_banter_fast_path,
+                                                                  overrides["group_banter_fast_path"]]),
+                                "kv_history_compaction": digest([installation_id, "kv_history_compaction",
+                                                                 kv_history_compaction,
+                                                                 overrides["kv_history_compaction"]]),
                                 "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction",
                                                                  qq_pre_reply_reaction,
                                                                  overrides["qq_pre_reply_reaction"]]),
@@ -502,6 +601,8 @@ class HostOptionsWebAPI:
                 "apply_modes": {"voice": "restart_host", "poke": "immediate",
                                 "forward_intake": "immediate_next_input",
                                 "group_tool_budget": "immediate_next_input",
+                                "group_banter_fast_path": "immediate_next_input",
+                                "kv_history_compaction": "immediate_next_input",
                                 "qq_pre_reply_reaction": "immediate",
                                 "qq_emoji_react": "immediate",
                                 "laya_runtime": "immediate_next_input",
@@ -574,8 +675,8 @@ class HostOptionsWebAPI:
             return outcome_response(Outcome.failed("host_options_save_failed", "the host settings could not be saved"))
 
     def _configure(self, operator, group, data):
-        if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "qq_pre_reply_reaction", "qq_emoji_react",
-                         "laya_runtime", "model_runtime", "balance"}:
+        if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "group_banter_fast_path", "kv_history_compaction",
+                         "qq_pre_reply_reaction", "qq_emoji_react", "laya_runtime", "model_runtime", "balance"}:
             raise TaskError("host_options_request_invalid", "unknown host settings group")
         current = self._view()
         token = current["edit_tokens"][group]
@@ -587,8 +688,8 @@ class HostOptionsWebAPI:
             return self._configure_balance(changes)
         if group == "laya_runtime":
             return self._configure_laya_runtime(changes, reset)
-        if group == "model_runtime":
-            return self._configure_model_runtime(changes, reset)
+        if group in _RUNTIME_EDITORS:
+            return self._configure_runtime_fields(group, changes, reset)
         allowed = {"voice": VOICE_FIELDS, "poke": POKE_FIELDS,
                    "forward_intake": FORWARD_FIELDS,
                    "group_tool_budget": GROUP_TOOL_BUDGET_FIELDS,
@@ -858,12 +959,16 @@ class HostOptionsWebAPI:
             _apply_live_semantic_debounce(self.controller)
         return {"saved": True, "apply_mode": "immediate_next_input", **self._view()}
 
-    def _configure_model_runtime(self, changes, reset=()):
-        if set(changes).union(reset) - MODEL_RUNTIME_FIELDS:
-            raise TaskError("host_options_request_invalid", "only the listed model and runtime settings can be changed here")
+    def _configure_runtime_fields(self, group, changes, reset):
+        specs = _RUNTIME_EDITORS[group]
+        touched = set(changes).union(reset)
+        if touched.difference(specs):
+            raise TaskError("host_options_request_invalid", "only the listed settings can be changed here")
         candidate = deepcopy(dict(self.controller.config))
+        runtime = candidate.get("runtime")
+        before_master = isinstance(runtime, dict) and runtime.get(_KV_MASTER) is True
         for name in reset:
-            section_name, key, *_ = MODEL_RUNTIME_SPECS[name]
+            section_name, key, *_ = specs[name]
             if section_name is None:
                 candidate.pop(key, None)
             else:
@@ -871,11 +976,14 @@ class HostOptionsWebAPI:
                 if type(section) is dict:
                     section.pop(key, None)
         for name, value in changes.items():
-            section_name, key, kind, low, high, _default = MODEL_RUNTIME_SPECS[name]
+            section_name, key, kind, low, high, _default = specs[name]
+            if kind == "str" and isinstance(value, str):
+                value = value.strip()
             if not _laya_runtime_value_ok(kind, value, low, high):
                 bounds = (
                     "true or false" if kind == "bool"
                     else f"one of {', '.join(low)}" if kind == "enum"
+                    else f"a string up to {high} chars" if kind == "str"
                     else f"an integer between {low} and {high}" if kind == "int"
                     else f"a number between {low} and {high}"
                 )
@@ -887,6 +995,11 @@ class HostOptionsWebAPI:
                 if type(section) is not dict:
                     raise TaskError("host_options_invalid", f"the {section_name} settings section has an invalid shape")
                 section[key] = float(value) if kind in ("unit", "open_unit") else value
+        # A Smart Upgrade undo restores the legacy master flag including its absence.
+        explicit_master = _KV_MASTER in reset or (
+            _KV_MASTER in changes and (group == "model_runtime" or changes[_KV_MASTER] != before_master)
+        )
+        _sync_kv_compaction_master_flag(candidate, touched_fields=touched, explicit_master=explicit_master)
         save = getattr(self.controller, "save_plugin_config", None)
         if not callable(save):
             raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
@@ -1081,6 +1194,12 @@ class HostOptionsWebAPI:
 
     async def model_runtime(self):
         return await self._run("model_runtime")
+
+    async def group_banter_fast_path(self):
+        return await self._run("group_banter_fast_path")
+
+    async def kv_history_compaction(self):
+        return await self._run("kv_history_compaction")
 
     async def balance(self):
         return await self._run("balance")

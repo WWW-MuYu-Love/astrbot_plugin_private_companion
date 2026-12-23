@@ -19,16 +19,19 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing
-from copy import copy as shallow_copy
-from dataclasses import dataclass
+from copy import copy as shallow_copy, deepcopy
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import logging
 from pathlib import Path
+import posixpath
+import re
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 try:
     from astrbot.core.agent.tool import FunctionTool, ToolSet
@@ -50,6 +53,7 @@ from companion_v2.conversation.history_compaction import (
     RollingGroupTopicCard,
     StepBatchHistoryCompactor,
     VALID_SUMMARY_ROLES,
+    choose_step_batch_split,
     find_complete_turn_spans,
     history_prefix_digest,
     is_compaction_summary_message,
@@ -71,6 +75,7 @@ from companion_v2.conversation.tool_result_condenser import (
     ToolResultHandleStore,
     compute_stable_handle_id,
     condense_tool_search_schema_payload,
+    matches_conversation_scope,
 )
 from companion_v2.conversation.voice_markup import (
     extract_pc_instructions,
@@ -93,6 +98,14 @@ from .core_reply_tool_guard import (
     summarize_names,
     turn_identity,
     undeclared_companion_calls,
+)
+from .core_reply_warm_compaction import (
+    CRITICAL_CONTEXT_PRESSURE_RATIO,
+    WarmCompactionCoordinator,
+    WarmPrefixSnapshot,
+    estimate_messages_tokens,
+    evaluate_warm_compaction_trigger,
+    resolve_model_max_context_tokens,
 )
 from .settings import RuntimeCompactionSettings, parse_runtime_compaction_settings
 
@@ -166,6 +179,11 @@ class WireProjectionStats:
     layered_images_evicted: int = 0
     layered_captions_stripped: int = 0
     layered_captions_restored: int = 0
+    banter_history_sliced: int = 0
+    banter_prompt_blocks_stripped: int = 0
+    warm_summary_promoted: bool = False
+    warm_compaction_scheduled: bool = False
+    submitted_images_evicted: int = 0
 
     @property
     def changed(self) -> bool:
@@ -184,6 +202,10 @@ class WireProjectionStats:
             or self.layered_images_evicted
             or self.layered_captions_stripped
             or self.layered_captions_restored
+            or self.banter_history_sliced
+            or self.banter_prompt_blocks_stripped
+            or self.warm_summary_promoted
+            or self.submitted_images_evicted
         )
 
 
@@ -229,6 +251,33 @@ class WireCompactionRuntime:
         )
         self._history_loader = history_loader
         self.group_topic_cards = group_topic_cards if group_topic_cards is not None else GroupTopicCardCache(max_groups=max_sessions)
+        self.warm_coordinator = WarmCompactionCoordinator(
+            max_sessions=self._max_sessions,
+            clock=clock,
+        )
+
+    def warm_compaction_telemetry(self) -> dict[str, Any]:
+        """Return thread-safe telemetry for 陪伴小屋 Token/Cache diagnostics & 「灵动升级」."""
+        return self.warm_coordinator.telemetry_snapshot()
+
+    def get_warm_snapshot(self, session_key: str) -> WarmPrefixSnapshot | None:
+        return self.warm_coordinator.get_snapshot(session_key)
+
+    async def await_warm_compaction(self, session_key: str, *, timeout: float = 5.0) -> bool:
+        return await self.warm_coordinator.wait_for_session(session_key, timeout=timeout)
+
+    async def shutdown_warm_compaction(self) -> None:
+        await self.warm_coordinator.shutdown()
+        if self.persistent_store is not None:
+            await self.persistent_store.await_pending_gc()
+
+    def discard_scope(self, scope: str) -> None:
+        """Drop active compaction state before the reset hook starts disk cleanup."""
+        with self._lock:
+            for key in tuple(self._sessions):
+                if matches_conversation_scope(key, scope):
+                    del self._sessions[key]
+            self.warm_coordinator.discard_scope(scope)
 
     def attach_persistent_cas(self, cas_dir: Path | str) -> PersistentToolResultCAS:
         """Bind a durable disk CAS store for cross-restart lossless handle read-back."""
@@ -263,6 +312,13 @@ class WireCompactionRuntime:
             config.min_recent_messages,
             config.summary_role,
             config.max_summary_chars,
+            config.mode,
+            config.trigger_ratio,
+            config.private_max_messages,
+            config.private_max_chars,
+            config.group_max_messages,
+            config.group_max_chars,
+            config.provider_id,
         )
         with self._lock:
             cursor = self._sessions.get(session_key)
@@ -850,7 +906,18 @@ def attach_core_reply_wire_compaction(
     """
     if event is None:
         return False
+    from .core_reply_perception import is_group_banter_zero_tool_mode
+
     setter = getattr(event, "set_extra", None)
+    if is_group_banter_zero_tool_mode(event):
+        if req is not None:
+            _strip_read_tool_result_tool(req)
+        if callable(setter):
+            try:
+                setter(CORE_WIRE_COMPACTION_EXTRA, None)
+            except Exception:
+                pass
+        return False
     settings = parse_runtime_compaction_settings(config, strict=False)
     if not settings.any_enabled:
         if req is not None:
@@ -887,6 +954,10 @@ def _resolve_compaction_binding(
     config: Any,
     compaction_runtime: WireCompactionRuntime | None,
 ) -> tuple[RuntimeCompactionSettings, WireCompactionRuntime | None, str]:
+    from .core_reply_perception import is_group_banter_zero_tool_mode
+
+    if is_group_banter_zero_tool_mode(event):
+        return RuntimeCompactionSettings(), None, ""
     attached: dict[str, Any] | None = None
     getter = getattr(event, "get_extra", None) if event is not None else None
     if callable(getter):
@@ -1280,17 +1351,20 @@ def _compact_completed_history(
     sample_messages: Sequence[Any],
     is_group: bool = False,
     group_key: str = "",
-) -> tuple[list[Any], int, bool]:
-    """Run KV-cache-friendly 20% step-batch compaction strictly on complete completed turns."""
-    if not history_cfg.enabled or not completed_body:
-        return completed_body, 0, False
+    allow_sync_compaction: bool = True,
+    turn_lock_state: dict[str, Any] | None = None,
+) -> tuple[list[Any], int, bool, bool]:
+    """Apply KV-cache-friendly completed-turn compaction with atomic double-buffer promotion."""
+    if not history_cfg.is_enabled_for_scope(is_group=is_group) or not completed_body:
+        return completed_body, 0, False, False
 
     canonical_body = [_to_compaction_dict(msg) for msg in completed_body]
+    scope_cfg = history_cfg.for_extractive_scope(is_group=is_group)
 
     with runtime._lock:
-        cursor = runtime.cursor_for(session_key, history_cfg)
-        # Validate cursor against raw completed prefix so session resets or history
-        # truncation cleanly restart compaction without stale summaries.
+        cursor = runtime.cursor_for(session_key, scope_cfg)
+        # Validate cursor against raw completed prefix so session resets or host
+        # llm_compress rebasing cleanly restart compaction without stale summaries.
         if cursor.compacted_through > 0:
             cursor_valid = (
                 cursor.compactor.summary is not None
@@ -1299,12 +1373,71 @@ def _compact_completed_history(
                 == cursor.compacted_prefix_hash
             )
             if not cursor_valid:
-                cursor.compactor = StepBatchHistoryCompactor(history_cfg)
+                cursor.compactor = StepBatchHistoryCompactor(scope_cfg)
                 cursor.compacted_through = 0
                 cursor.compacted_prefix_hash = ""
+                runtime.warm_coordinator.discard_session(session_key, count_stale=True)
+
+        # Promote a double-buffered background warm summary atomically ONLY on Round 1
+        # of a turn so multi-tool rounds within the same turn stay 100% byte-locked.
+        turn_locked = bool(isinstance(turn_lock_state, dict) and turn_lock_state.get("_compaction_turn_locked"))
+        if not turn_locked:
+            pending = runtime.warm_coordinator.peek_pending_commit(session_key)
+            if pending is not None:
+                pending_valid = (
+                    pending.config_signature == cursor.config_signature
+                    and 0 < pending.compacted_through <= len(canonical_body)
+                    and history_prefix_digest(canonical_body, up_to=pending.compacted_through)
+                    == pending.compacted_prefix_hash
+                )
+                if pending_valid:
+                    retained_canonical = canonical_body[pending.compacted_through:]
+                    retained_original = completed_body[pending.compacted_through:]
+                    valid_turn_start = (
+                        not retained_canonical
+                        or (
+                            str(retained_canonical[0].get("role") or "").strip().lower() == "user"
+                            and not is_turn_continuation_message(retained_canonical[0])
+                        )
+                    )
+                    pending_valid = (
+                        valid_turn_start
+                        and validate_tool_span_integrity(retained_canonical)
+                        and tool_call_pairing_is_legal(retained_original)
+                    )
+                if pending_valid:
+                    runtime.warm_coordinator.pop_pending_commit(session_key)
+                    cursor.compactor.summary = pending.summary
+                    cursor.compactor.compaction_count += 1
+                    cursor.compacted_through = pending.compacted_through
+                    cursor.compacted_prefix_hash = pending.compacted_prefix_hash
+                    runtime.warm_coordinator.telemetry.record_applied()
+                    if is_group and pending.evicted_canonical:
+                        target_group_key = str(group_key or pending.group_key or session_key).strip()
+                        if target_group_key:
+                            runtime.record_group_topic_card(target_group_key, pending.evicted_canonical)
+                    if isinstance(turn_lock_state, dict):
+                        turn_lock_state["_compaction_turn_locked"] = True
+                    summary_msg = _build_summary_wire_message(pending.summary, scope_cfg, sample_messages)
+                    return [summary_msg, *retained_original], len(pending.evicted_canonical), True, True
+                # History diverged or config changed while background compaction ran: discard cleanly.
+                runtime.warm_coordinator.pop_pending_commit(session_key)
+                runtime.warm_coordinator.telemetry.record_stale_discarded()
+
+        if isinstance(turn_lock_state, dict):
+            turn_lock_state["_compaction_turn_locked"] = True
 
         working_canonical = canonical_body[cursor.compacted_through:]
         working_original = completed_body[cursor.compacted_through:]
+
+        # In warm_llm mode with an active async provider, NEVER block the live reply turn
+        # with synchronous compaction; serve the current byte-locked view and schedule async
+        # compaction right after the reply finishes!
+        if not allow_sync_compaction:
+            if cursor.compacted_through > 0 and cursor.compactor.summary is not None:
+                summary_msg = _build_summary_wire_message(cursor.compactor.summary, scope_cfg, sample_messages)
+                return [summary_msg, *working_original], 0, True, False
+            return completed_body, 0, False, False
 
         prev_summary = cursor.compactor.summary
         prev_count = cursor.compactor.compaction_count
@@ -1332,9 +1465,9 @@ def _compact_completed_history(
                 cursor.compactor.compaction_count = prev_count
                 cursor.compactor.last_prefix_hash = prev_hash
                 if cursor.compacted_through > 0 and prev_summary is not None:
-                    summary_msg = _build_summary_wire_message(prev_summary, history_cfg, sample_messages)
-                    return [summary_msg, *working_original], 0, True
-                return completed_body, 0, False
+                    summary_msg = _build_summary_wire_message(prev_summary, scope_cfg, sample_messages)
+                    return [summary_msg, *working_original], 0, True, False
+                return completed_body, 0, False, False
 
             new_through = cursor.compacted_through + split_idx
             cursor.compacted_through = new_through
@@ -1343,14 +1476,14 @@ def _compact_completed_history(
                 target_group_key = str(group_key or session_key).strip()
                 if target_group_key:
                     runtime.record_group_topic_card(target_group_key, working_canonical[:split_idx])
-            summary_msg = _build_summary_wire_message(result.summary, history_cfg, sample_messages)
-            return [summary_msg, *retained_original], result.compacted_count, True
+            summary_msg = _build_summary_wire_message(result.summary, scope_cfg, sample_messages)
+            return [summary_msg, *retained_original], result.compacted_count, True, False
 
         if cursor.compacted_through > 0 and cursor.compactor.summary is not None:
-            summary_msg = _build_summary_wire_message(cursor.compactor.summary, history_cfg, sample_messages)
-            return [summary_msg, *working_original], 0, True
+            summary_msg = _build_summary_wire_message(cursor.compactor.summary, scope_cfg, sample_messages)
+            return [summary_msg, *working_original], 0, True, False
 
-    return completed_body, 0, False
+    return completed_body, 0, False, False
 
 
 def _project_compact_completed_turns(
@@ -1363,17 +1496,19 @@ def _project_compact_completed_turns(
     reader: CompanionReadToolResultTool | None = None,
     is_group: bool = False,
     group_key: str = "",
-) -> tuple[list[Any], int, int, int, bool]:
+    allow_sync_history_compaction: bool = True,
+    turn_lock_state: dict[str, Any] | None = None,
+) -> tuple[list[Any], int, int, int, bool, bool]:
     """Apply opt-in tool-result and step-batch compaction strictly to completed turns."""
     if not settings.any_enabled or not messages:
-        return messages, 0, 0, 0, False
+        return messages, 0, 0, 0, False, False
 
     leading_system_end, completed_end = _completed_region_bounds(
         messages,
         current_prompt=current_prompt,
     )
     if completed_end <= leading_system_end:
-        return messages, 0, 0, 0, False
+        return messages, 0, 0, 0, False, False
 
     leading_system = messages[:leading_system_end]
     completed_body = messages[leading_system_end:completed_end]
@@ -1388,7 +1523,7 @@ def _project_compact_completed_turns(
         session_key=session_key,
         reader=reader,
     )
-    projected_completed, history_compacted, summary_active = _compact_completed_history(
+    projected_completed, history_compacted, summary_active, warm_promoted = _compact_completed_history(
         projected_completed,
         settings.history,
         runtime,
@@ -1396,9 +1531,11 @@ def _project_compact_completed_turns(
         sample_messages=messages,
         is_group=is_group,
         group_key=group_key,
+        allow_sync_compaction=allow_sync_history_compaction,
+        turn_lock_state=turn_lock_state,
     )
     if not tool_condensed and not history_compacted and not summary_active:
-        return messages, 0, 0, 0, False
+        return messages, 0, 0, 0, False, False
 
     candidate = [*leading_system, *projected_completed, *active_turn]
     if was_legal and not tool_call_pairing_is_legal(candidate):
@@ -1406,8 +1543,545 @@ def _project_compact_completed_turns(
             "[CompanionV2] 出站压缩后工具调用配对复核未通过，已回退未压缩投影 session=%s",
             session_key,
         )
-        return messages, 0, 0, 0, False
-    return candidate, tool_condensed, chars_saved, history_compacted, summary_active
+        return messages, 0, 0, 0, False, False
+    return candidate, tool_condensed, chars_saved, history_compacted, summary_active, warm_promoted
+
+
+def _resolve_scope_info(event: Any, session_key: str) -> tuple[bool, str]:
+    is_group_turn = False
+    topic_group_key = ""
+    if event is not None and callable(getattr(event, "get_extra", None)):
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core_extra = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prep = core_extra.get("prepared") if isinstance(core_extra, Mapping) else None
+        if isinstance(prep, Mapping) and prep.get("channel") == "group":
+            is_group_turn = True
+            ctx = prep.get("context")
+            scope = getattr(ctx, "scope", None)
+            topic_group_key = str(
+                getattr(scope, "key", "")
+                or getattr(ctx, "key", "")
+                or getattr(event, "unified_msg_origin", "")
+                or session_key
+            ).strip()
+            return is_group_turn, topic_group_key
+    umo = str(getattr(event, "unified_msg_origin", "") or "") if event is not None else ""
+    if ":GroupMessage:" in umo:
+        return True, umo
+    return False, ""
+
+
+def _resolve_host_context(event: Any, run_context: Any, runner: Any) -> Any:
+    from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+
+    getter = getattr(event, "get_extra", None)
+    core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    for candidate in (
+        core.get("_native_context") if isinstance(core, Mapping) else None,
+        getattr(getattr(run_context, "context", None), "context", None),
+        getattr(run_context, "context", None),
+        getattr(runner, "context", None),
+        getattr(event, "context", None),
+    ):
+        if candidate is not None and callable(getattr(candidate, "get_provider_by_id", None)):
+            return candidate
+    return None
+
+
+def _response_raw_chunk_text(response: Any) -> str:
+    """Return raw streaming chunk text without stripping inter-token whitespace."""
+    text = getattr(response, "completion_text", None)
+    if isinstance(text, str) and text:
+        return text
+    chain = getattr(response, "result_chain", None)
+    getter = getattr(chain, "get_plain_text", None) if chain is not None else None
+    if callable(getter):
+        try:
+            plain = getter()
+            if isinstance(plain, str):
+                return plain
+        except Exception:
+            pass
+    return ""
+
+
+def _response_reply_text(response: Any) -> str:
+    return _response_raw_chunk_text(response).strip()
+
+
+def _clean_optional_str(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _response_reported_input_tokens(response: Any, runner: Any) -> int:
+    usage = getattr(response, "usage", None)
+    if usage is not None:
+        val = getattr(usage, "input", None) or getattr(usage, "reported_input", None)
+        if type(val) is int and val > 0:
+            return val
+        if isinstance(usage, Mapping):
+            raw = usage.get("input") or usage.get("input_tokens") or usage.get("prompt_tokens")
+            if type(raw) is int and raw > 0:
+                return raw
+    ctx_usage = getattr(response, "context_token_usage", None)
+    if type(ctx_usage) is int and ctx_usage > 0:
+        return ctx_usage
+    for attr in ("_last_effective_input_tokens", "_last_reported_input_tokens"):
+        val = getattr(runner, attr, None)
+        if type(val) is int and val > 0:
+            return val
+    return 0
+
+
+def _maybe_capture_and_schedule_warm_compaction(
+    *,
+    raw_contexts: list[Any],
+    projected_messages: list[Any],
+    payload: Any,
+    final_response: Any,
+    streamed_reply_text: str = "",
+    streamed_input_tokens: int = 0,
+    event: Any,
+    req: Any,
+    runner: Any,
+    run_context: Any,
+    provider: Any,
+    config: Any,
+    compaction_runtime: WireCompactionRuntime | None,
+) -> bool:
+    """Capture warm-prefix snapshot after a successful reply and schedule async compaction."""
+    if (
+        not raw_contexts
+        or not projected_messages
+        or final_response is None
+        or provider is None
+        or not callable(getattr(provider, "text_chat", None))
+        or getattr(final_response, "role", None) != "assistant"
+        or getattr(final_response, "tools_call_name", None)
+        or getattr(final_response, "tools_call_ids", None)
+    ):
+        return False
+
+    compaction_settings, active_runtime, session_key = _resolve_compaction_binding(
+        event, req, config, compaction_runtime,
+    )
+    if active_runtime is None:
+        return False
+    history_cfg = compaction_settings.history
+    if history_cfg.mode != "warm_llm":
+        return False
+    is_group_turn, topic_group_key = _resolve_scope_info(event, session_key)
+    if not history_cfg.is_enabled_for_scope(is_group=is_group_turn):
+        return False
+
+    reply_text = _response_reply_text(final_response) or streamed_reply_text.strip()
+    reported_tokens = _response_reported_input_tokens(final_response, runner) or max(0, int(streamed_input_tokens))
+    model_name = (
+        payload.get("model")
+        if isinstance(payload, Mapping) and isinstance(payload.get("model"), str)
+        else getattr(req, "model", None)
+    )
+    max_context_tokens = resolve_model_max_context_tokens(
+        runner=runner,
+        provider=provider,
+        model=model_name,
+    )
+    func_tool = (
+        payload.get("func_tool")
+        if isinstance(payload, Mapping) and "func_tool" in payload
+        else getattr(req, "func_tool", None)
+    )
+    system_prompt = (
+        payload.get("system_prompt")
+        if isinstance(payload, Mapping) and isinstance(payload.get("system_prompt"), str)
+        else getattr(req, "system_prompt", None)
+    )
+    conv = getattr(req, "conversation", None)
+    payload_session_id = _clean_optional_str(
+        payload.get("session_id") if isinstance(payload, Mapping) else None
+    ) or _clean_optional_str(getattr(req, "session_id", None))
+    payload_conversation_id = _clean_optional_str(
+        payload.get("conversation_id") if isinstance(payload, Mapping) else None
+    ) or _clean_optional_str(getattr(conv, "cid", None))
+    payload_persona_id = _clean_optional_str(
+        payload.get("persona_id") if isinstance(payload, Mapping) else None
+    )
+    if payload_persona_id is None and event is not None and callable(getattr(event, "get_extra", None)):
+        try:
+            payload_persona_id = _clean_optional_str(event.get_extra("_trace_persona_id"))
+        except Exception:
+            payload_persona_id = None
+    if payload_persona_id is None:
+        payload_persona_id = _clean_optional_str(getattr(conv, "persona_id", None))
+
+    snapshot = WarmPrefixSnapshot(
+        session_key=session_key,
+        is_group=is_group_turn,
+        group_key=topic_group_key,
+        wire_messages=tuple(projected_messages),
+        system_prompt=system_prompt,
+        func_tool=func_tool,
+        model=model_name,
+        provider=provider,
+        host_context=_resolve_host_context(event, run_context, runner),
+        assistant_reply_text=reply_text,
+        prompt_tokens=reported_tokens,
+        max_context_tokens=max_context_tokens,
+        captured_at=active_runtime.warm_coordinator._clock(),
+        session_id=payload_session_id,
+        conversation_id=payload_conversation_id,
+        persona_id=payload_persona_id,
+    )
+    leading_system_end, completed_end = _completed_region_bounds(
+        raw_contexts,
+        current_prompt=getattr(req, "prompt", None),
+    )
+    if completed_end <= leading_system_end:
+        return False
+
+    raw_completed_before = [_to_compaction_dict(m) for m in raw_contexts[leading_system_end:completed_end]]
+    raw_active_turn = [_to_compaction_dict(m) for m in raw_contexts[completed_end:]]
+    raw_completed_after = [*raw_completed_before, *raw_active_turn]
+    if reply_text:
+        raw_completed_after.append({"role": "assistant", "content": reply_text})
+
+    scope_cfg = history_cfg.for_extractive_scope(is_group=is_group_turn)
+    with active_runtime._lock:
+        cursor = active_runtime.cursor_for(session_key, scope_cfg)
+        if cursor.compacted_through > 0:
+            cursor_valid = (
+                cursor.compactor.summary is not None
+                and cursor.compacted_through <= len(raw_completed_before)
+                and history_prefix_digest(raw_completed_before, up_to=cursor.compacted_through)
+                == cursor.compacted_prefix_hash
+            )
+            if not cursor_valid:
+                cursor.compactor = StepBatchHistoryCompactor(scope_cfg)
+                cursor.compacted_through = 0
+                cursor.compacted_prefix_hash = ""
+                active_runtime.warm_coordinator.discard_session(session_key, count_stale=True)
+        compacted_through = cursor.compacted_through
+        previous_summary = cursor.compactor.summary
+        config_signature = cursor.config_signature
+
+    working_after = raw_completed_after[compacted_through:]
+    effective_tokens = estimate_messages_tokens(
+        projected_messages,
+        reported_input_tokens=reported_tokens,
+    )
+    should_trigger, trigger_reason, _ = evaluate_warm_compaction_trigger(
+        working_after,
+        config=history_cfg,
+        is_group=is_group_turn,
+        effective_context_tokens=effective_tokens,
+        max_context_tokens=max_context_tokens,
+    )
+    if not should_trigger:
+        return False
+
+    manual_chars = history_cfg.manual_max_chars_for_scope(is_group=is_group_turn)
+    split_idx = choose_step_batch_split(
+        working_after,
+        target_retain_ratio=history_cfg.target_retain_ratio,
+        min_recent_messages=history_cfg.min_recent_messages,
+        max_chars=manual_chars if manual_chars > 0 else None,
+        allow_relax_min_recent=(trigger_reason == "model_context_ratio"),
+    )
+    if split_idx <= 0:
+        return False
+
+    # Keep the just-completed turn verbatim in the retained tail so compacted_prefix_hash
+    # strictly covers already-persisted history and matches Turn N+1 byte-for-byte!
+    max_split_before = len(raw_completed_before) - compacted_through
+    if max_split_before <= 0:
+        return False
+    if split_idx > max_split_before:
+        spans = find_complete_turn_spans(working_after)
+        valid_cuts = [span_end for _, span_end in spans if 0 < span_end <= max_split_before]
+        if not valid_cuts:
+            return False
+        split_idx = valid_cuts[-1]
+
+    evicted_canonical = working_after[:split_idx]
+    retained_canonical = working_after[split_idx:]
+    if not evicted_canonical or not retained_canonical:
+        return False
+    first_retained = retained_canonical[0]
+    if (
+        str(first_retained.get("role") or "").strip().lower() != "user"
+        or is_turn_continuation_message(first_retained)
+        or not validate_tool_span_integrity(retained_canonical)
+    ):
+        return False
+
+    new_through = compacted_through + split_idx
+    new_prefix_hash = history_prefix_digest(raw_completed_before, up_to=new_through)
+    critical_pressure = effective_tokens >= int(max_context_tokens * CRITICAL_CONTEXT_PRESSURE_RATIO)
+    active_runtime.warm_coordinator.record_snapshot(snapshot)
+    return active_runtime.warm_coordinator.schedule_compaction(
+        snapshot=snapshot,
+        config=history_cfg,
+        config_signature=config_signature,
+        previous_summary=previous_summary,
+        evicted_canonical=evicted_canonical,
+        retained_canonical=retained_canonical,
+        new_compacted_through=new_through,
+        new_compacted_prefix_hash=new_prefix_hash,
+        trigger_reason=trigger_reason,
+        critical_pressure=critical_pressure,
+    )
+
+
+_SEND_MESSAGE_TOOL_NAME = "send_message_to_user"
+_TOOL_IMAGE_HEADER_RE = re.compile(
+    r"^\[Image from tool '([^']+)', path='([^']+)'[^\]]*\]$"
+)
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _normalize_submitted_image_refs(raw: Any) -> set[str]:
+    """Normalize a local path, file URI, or URL into canonical match keys (zero I/O)."""
+    if not isinstance(raw, str):
+        return set()
+    stripped = raw.strip()
+    if not stripped or stripped.lower().startswith("data:"):
+        return set()
+    keys: set[str] = {stripped}
+    lowered = stripped.lower()
+    if lowered.startswith(("http://", "https://")):
+        return keys
+    candidate = stripped
+    if lowered.startswith("file://"):
+        try:
+            parsed = urlparse(stripped)
+            path_part = unquote(parsed.path or "")
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                candidate = f"//{parsed.netloc}{path_part}"
+            elif re.match(r"^/[A-Za-z]:/", path_part):
+                candidate = path_part[1:]
+            else:
+                candidate = path_part
+        except Exception:
+            candidate = stripped
+    slashed = candidate.replace("\\", "/")
+    if slashed:
+        norm = posixpath.normpath(slashed)
+        keys.add(slashed)
+        keys.add(norm)
+        if _WINDOWS_DRIVE_PREFIX_RE.match(slashed):
+            keys.add(slashed.lower())
+        if _WINDOWS_DRIVE_PREFIX_RE.match(norm):
+            keys.add(norm.lower())
+    return keys
+
+
+def _parse_tool_arguments_mapping(raw_args: Any) -> Mapping[str, Any] | None:
+    if isinstance(raw_args, Mapping):
+        return raw_args
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, Mapping) else None
+    return None
+
+
+def _is_submitted_send_result(content: Any) -> bool:
+    """Return True when a send_message_to_user tool result represents a submitted send."""
+    if isinstance(content, str):
+        text = content.strip()
+    elif isinstance(content, list):
+        pieces = []
+        for part in content:
+            part_text = _value(part, "text")
+            if isinstance(part_text, str) and part_text.strip():
+                pieces.append(part_text.strip())
+        text = "\n".join(pieces).strip()
+    else:
+        text = ""
+    if not text:
+        return False
+    lowered = text.lower()
+    if lowered.startswith(("error:", "error ", "[error]", "failed to ", "tool execution failed")):
+        return False
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            if parsed.get("delivery_status") == "unknown":
+                return True
+            if parsed.get("ok") is False or parsed.get("error"):
+                return False
+            status = str(parsed.get("status") or "").strip().lower()
+            if status in {"failed", "error", "denied", "blocked"}:
+                return False
+    return True
+
+
+def _collect_submitted_image_refs(messages: Sequence[Any]) -> dict[str, int]:
+    """Map normalized submitted image refs to the earliest send_message_to_user message index."""
+    tool_results_by_id: dict[str, Any] = {}
+    for msg in messages:
+        if _value(msg, "role") != "tool":
+            continue
+        cid = _value(msg, "tool_call_id")
+        if isinstance(cid, str) and cid:
+            tool_results_by_id[cid] = _value(msg, "content")
+
+    submitted: dict[str, int] = {}
+    for msg_index, msg in enumerate(messages):
+        if _value(msg, "role") != "assistant":
+            continue
+        for call in _value(msg, "tool_calls") or ():
+            cid = _value(call, "id")
+            if not isinstance(cid, str) or cid not in tool_results_by_id:
+                continue
+            if not _is_submitted_send_result(tool_results_by_id[cid]):
+                continue
+            raw_name = _call_name(call)
+            if not isinstance(raw_name, str) or not raw_name:
+                continue
+            fn = _value(call, "function")
+            raw_args = _value(fn, "arguments") if fn is not None else _value(call, "arguments")
+            resolved_name, resolved_args = _unwrap_deferred_call(raw_name, raw_args)
+            if str(resolved_name or "").strip() != _SEND_MESSAGE_TOOL_NAME:
+                continue
+            args_map = _parse_tool_arguments_mapping(resolved_args)
+            if not isinstance(args_map, Mapping):
+                continue
+            items = args_map.get("messages")
+            if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+                continue
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                if str(item.get("type") or "").strip().lower() != "image":
+                    continue
+                for field_name in ("path", "url"):
+                    for key in _normalize_submitted_image_refs(item.get(field_name)):
+                        prev = submitted.get(key)
+                        if prev is None or msg_index > prev:
+                            submitted[key] = msg_index
+    return submitted
+
+
+def _extract_wire_image_part_refs(part: Any) -> tuple[bool, str, str, Any]:
+    """Return ``(is_image, image_id, image_url, tool_result_index)`` for a wire content part."""
+    if _value(part, "type") != "image_url":
+        return False, "", "", None
+    image_url_obj = _value(part, "image_url")
+    if isinstance(image_url_obj, str):
+        return True, "", image_url_obj, None
+    image_id = str(_value(image_url_obj, "id") or "").strip()
+    url = str(_value(image_url_obj, "url") or "").strip()
+    tool_result_index = _value(image_url_obj, "tool_result_index")
+    return True, image_id, url, tool_result_index
+
+
+def _project_evict_submitted_generated_images(
+    messages: list[Any],
+    *,
+    start_index: int = 0,
+) -> tuple[list[Any], int]:
+    """Copy-on-write strip heavy generated image attachments already submitted via send_message_to_user.
+
+    Preserves a compact text receipt in place of the dropped image part so follow-up
+    rounds and subsequent turns do not re-encode or re-read multi-megabyte generated
+    PNGs that have already been sent. Never mutates *messages* or any nested objects.
+    """
+    submitted = _collect_submitted_image_refs(messages)
+    if not submitted:
+        return messages, 0
+
+    from .core_reply_media import _clone_message_content, _clone_part_with_text, _make_text_part
+
+    projected: list[Any] | None = None
+    evicted = 0
+
+    for msg_index in range(max(0, start_index), len(messages)):
+        message = messages[msg_index]
+        role = _value(message, "role")
+        if role == "system":
+            continue
+        content = _value(message, "content")
+        if not isinstance(content, list) or not content:
+            continue
+
+        new_parts: list[Any] = []
+        msg_changed = False
+        is_turn_continuation = bool(_value(message, "_turn_continuation"))
+
+        for part in content:
+            is_img, image_id, image_url, tool_result_index = _extract_wire_image_part_refs(part)
+            if not is_img:
+                new_parts.append(part)
+                continue
+
+            header_match = None
+            if new_parts and _value(new_parts[-1], "type") == "text":
+                prev_text = _value(new_parts[-1], "text")
+                if isinstance(prev_text, str):
+                    header_match = _TOOL_IMAGE_HEADER_RE.match(prev_text.strip())
+
+            is_tool_image = bool(
+                header_match is not None
+                or tool_result_index is not None
+                or role == "tool"
+                or is_turn_continuation
+            )
+            if not is_tool_image:
+                new_parts.append(part)
+                continue
+
+            candidate_raw_refs: list[str] = []
+            if header_match is not None:
+                candidate_raw_refs.append(header_match.group(2))
+            if image_id:
+                candidate_raw_refs.append(image_id)
+            if image_url and not image_url.lower().startswith("data:"):
+                candidate_raw_refs.append(image_url)
+
+            matched_ref = ""
+            for raw_ref in candidate_raw_refs:
+                for key in _normalize_submitted_image_refs(raw_ref):
+                    send_index = submitted.get(key)
+                    if send_index is not None and msg_index < send_index:
+                        matched_ref = raw_ref
+                        break
+                if matched_ref:
+                    break
+
+            if not matched_ref:
+                new_parts.append(part)
+                continue
+
+            if header_match is not None:
+                tool_name, header_path = header_match.group(1), header_match.group(2)
+                receipt_text = (
+                    f"[Image from tool '{tool_name}', path='{header_path}'] "
+                    "(已通过 send_message_to_user 提交，原图已折叠)"
+                )
+                new_parts[-1] = _clone_part_with_text(new_parts[-1], receipt_text)
+            else:
+                receipt_text = f"[已通过 send_message_to_user 提交图片，原图已折叠: path='{matched_ref}']"
+                new_parts.append(_make_text_part(message, receipt_text))
+            evicted += 1
+            msg_changed = True
+
+        if msg_changed:
+            if projected is None:
+                projected = list(messages)
+            projected[msg_index] = _clone_message_content(message, new_parts)
+
+    return (projected if projected is not None else messages), evicted
 
 
 def project_wire_messages(
@@ -1423,6 +2097,8 @@ def project_wire_messages(
     config: Any = None,
     compaction_runtime: WireCompactionRuntime | None = None,
     layered_image_budget: Any = None,
+    preserve_history_images: bool = False,
+    warm_async_available: bool = False,
 ) -> tuple[Any, WireProjectionStats]:
     """Return a provider-safe copy of *messages* without mutating the input list or items."""
     if not isinstance(messages, list) or not messages:
@@ -1515,6 +2191,7 @@ def project_wire_messages(
     tool_result_chars_saved = 0
     history_compacted = 0
     history_summary_active = False
+    warm_summary_promoted = False
     compaction_settings, active_runtime, session_key = _resolve_compaction_binding(
         event, req, config, compaction_runtime,
     )
@@ -1532,22 +2209,15 @@ def project_wire_messages(
                     reader = None
         else:
             reader = None
-        is_group_turn = False
-        topic_group_key = ""
-        if event is not None and callable(getattr(event, "get_extra", None)):
-            from .core_reply import CORE_REPLY_CONTEXT_EXTRA
-            core_extra = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-            prep = core_extra.get("prepared") if isinstance(core_extra, Mapping) else None
-            if isinstance(prep, Mapping) and prep.get("channel") == "group":
-                is_group_turn = True
-                ctx = prep.get("context")
-                scope = getattr(ctx, "scope", None)
-                topic_group_key = str(
-                    getattr(scope, "key", "")
-                    or getattr(ctx, "key", "")
-                    or getattr(event, "unified_msg_origin", "")
-                    or session_key
-                ).strip()
+        is_group_turn, topic_group_key = _resolve_scope_info(event, session_key)
+        turn_lock_state = (
+            event.get_extra(CORE_WIRE_PROJECTION_EXTRA)
+            if event is not None and callable(getattr(event, "get_extra", None))
+            else None
+        )
+        allow_sync_history = not (
+            warm_async_available and compaction_settings.history.mode == "warm_llm"
+        )
         try:
             (
                 working,
@@ -1555,6 +2225,7 @@ def project_wire_messages(
                 tool_result_chars_saved,
                 history_compacted,
                 history_summary_active,
+                warm_summary_promoted,
             ) = _project_compact_completed_turns(
                 working,
                 settings=compaction_settings,
@@ -1564,16 +2235,20 @@ def project_wire_messages(
                 reader=reader,
                 is_group=is_group_turn,
                 group_key=topic_group_key,
+                allow_sync_history_compaction=allow_sync_history,
+                turn_lock_state=turn_lock_state if isinstance(turn_lock_state, dict) else None,
             )
-            if tool_results_condensed or history_compacted:
+            if tool_results_condensed or history_compacted or warm_summary_promoted:
                 logger.info(
                     "[CompanionV2] 出站投影已应用已完成轮次压缩 mode=wire_projection where=%s "
-                    "tool_condensed=%s chars_saved=%s history_compacted=%s summary_active=%s event_ref=%s",
+                    "tool_condensed=%s chars_saved=%s history_compacted=%s summary_active=%s "
+                    "warm_promoted=%s event_ref=%s",
                     where,
                     tool_results_condensed,
                     tool_result_chars_saved,
                     history_compacted,
                     history_summary_active,
+                    warm_summary_promoted,
                     _event_ref(event),
                 )
         except Exception:
@@ -1585,6 +2260,30 @@ def project_wire_messages(
             tool_result_chars_saved = 0
             history_compacted = 0
             history_summary_active = False
+            warm_summary_promoted = False
+
+    # ACP v1 compares the next history prefix to the persisted original.
+    # Let ACP budget replay images, and keep our eviction/budget for the live turn.
+    image_projection_start = _current_turn_start(working) if preserve_history_images else 0
+    submitted_images_evicted = 0
+    try:
+        working, submitted_images_evicted = _project_evict_submitted_generated_images(
+            working, start_index=image_projection_start,
+        )
+        if submitted_images_evicted:
+            logger.info(
+                "[CompanionV2] 出站投影已折叠已提交生图附件 mode=wire_projection where=%s "
+                "evicted=%s event_ref=%s",
+                where,
+                submitted_images_evicted,
+                _event_ref(event),
+            )
+    except Exception:
+        logger.warning(
+            "[CompanionV2] 出站投影已提交生图附件折叠失败，保留原样继续 where=%s event_ref=%s",
+            where, _event_ref(event), exc_info=True,
+        )
+        submitted_images_evicted = 0
 
     layered_images_decayed = 0
     layered_images_evicted = 0
@@ -1598,7 +2297,11 @@ def project_wire_messages(
             if layered_image_budget is not None
             else parse_layered_image_budget_policy(config, strict=False)
         )
-        working, img_stats = apply_layered_image_budget(working, policy=layered_policy)
+        start = image_projection_start
+        budgeted, img_stats = apply_layered_image_budget(
+            working[start:] if start else working, policy=layered_policy,
+        )
+        working = working[:start] + budgeted if start else budgeted
         if img_stats.changed:
             layered_images_decayed = img_stats.thumbnail_images
             layered_images_evicted = img_stats.evicted_images
@@ -1621,6 +2324,74 @@ def project_wire_messages(
             where, _event_ref(event), exc_info=True,
         )
 
+    banter_history_sliced = 0
+    banter_prompt_blocks_stripped = 0
+    if event is not None:
+        try:
+            from .core_reply_perception import group_banter_zero_tool_wire_config
+
+            banter_wire_cfg = group_banter_zero_tool_wire_config(event)
+        except Exception:
+            banter_wire_cfg = None
+        if isinstance(banter_wire_cfg, Mapping):
+            from companion_v2.conversation.group_banter_fast_path import (
+                DEFAULT_GROUP_BANTER_FAST_PATH_MAX_TURNS,
+                slice_pure_banter_history,
+                strip_banter_tool_prompt_blocks,
+            )
+
+            sys_end = 0
+            while sys_end < len(working) and str(_value(working[sys_end], "role") or "").strip().lower() == "system":
+                sys_end += 1
+            leading_system = list(working[:sys_end])
+            for idx, sys_msg in enumerate(leading_system):
+                raw_content = _value(sys_msg, "content")
+                if isinstance(raw_content, str):
+                    stripped = strip_banter_tool_prompt_blocks(raw_content)
+                    if stripped != raw_content:
+                        leading_system[idx] = _clone_message_update(sys_msg, "content", stripped)
+                        banter_prompt_blocks_stripped += 1
+                elif isinstance(raw_content, list):
+                    new_parts = []
+                    parts_changed = False
+                    for part in raw_content:
+                        if isinstance(part, Mapping) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                            stripped = strip_banter_tool_prompt_blocks(part["text"])
+                            if stripped != part["text"]:
+                                new_parts.append({**part, "text": stripped})
+                                parts_changed = True
+                                continue
+                        elif getattr(part, "type", None) == "text" and isinstance(getattr(part, "text", None), str):
+                            stripped = strip_banter_tool_prompt_blocks(part.text)
+                            if stripped != part.text:
+                                new_parts.append(_clone_message_update(part, "text", stripped))
+                                parts_changed = True
+                                continue
+                        new_parts.append(part)
+                    if parts_changed:
+                        leading_system[idx] = _clone_message_update(sys_msg, "content", new_parts)
+                        banter_prompt_blocks_stripped += 1
+
+            turn_start = _current_turn_start(working)
+            if turn_start < sys_end:
+                turn_start = sys_end
+            completed_history = working[sys_end:turn_start]
+            active_turn = working[turn_start:]
+            max_turns = int(banter_wire_cfg.get("max_turns") or DEFAULT_GROUP_BANTER_FAST_PATH_MAX_TURNS)
+            sliced_history = slice_pure_banter_history(completed_history, max_turns=max_turns)
+            removed_count = max(0, len(completed_history) - len(sliced_history))
+            if removed_count or banter_prompt_blocks_stripped:
+                banter_history_sliced = removed_count
+                working = [*leading_system, *sliced_history, *active_turn]
+                logger.info(
+                    "[CompanionV2] 出站投影已应用纯聊零工具只读视图 mode=wire_projection where=%s "
+                    "history_removed=%s prompt_blocks_stripped=%s event_ref=%s",
+                    where,
+                    banter_history_sliced,
+                    banter_prompt_blocks_stripped,
+                    _event_ref(event),
+                )
+
     stats = WireProjectionStats(
         reasoning_trimmed=reasoning_trimmed,
         pc_instr_normalized=pc_instr_normalized,
@@ -1638,6 +2409,10 @@ def project_wire_messages(
         layered_images_evicted=layered_images_evicted,
         layered_captions_stripped=layered_captions_stripped,
         layered_captions_restored=layered_captions_restored,
+        banter_history_sliced=banter_history_sliced,
+        banter_prompt_blocks_stripped=banter_prompt_blocks_stripped,
+        warm_summary_promoted=warm_summary_promoted,
+        submitted_images_evicted=submitted_images_evicted,
     )
     return working, stats
 
@@ -1657,15 +2432,53 @@ def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
             state["changed_invocations"] = int(state.get("changed_invocations", 0) or 0) + 1
 
 
-def _project_model_perception(messages, event, runner, *, provider, model, payload=None):
+def _projection_provider(runner, provider):
+    """Use the provider for this attempt, including native fallbacks."""
+    if provider is not None:
+        return provider
+    attempt = getattr(runner, "_attempt_provider", None)
+    return attempt if attempt is not None else getattr(runner, "provider", None)
+
+
+def _agy_persisted_user(contexts, run_context) -> dict[str, Any] | None:
+    """Snapshot the host's actual user message before projection, excluding tool re-queries."""
+    live = getattr(run_context, "messages", None)
+    if not contexts or not live or contexts[-1] is not live[-1]:
+        return None
+    user = contexts[-1]
+    if (
+        _value(user, "role") != "user"
+        or _value(user, "_no_save")
+        or _value(user, "_turn_continuation")
+    ):
+        return None
+    try:
+        if isinstance(user, Mapping):
+            content = user.get("content")
+            if isinstance(content, list):
+                content = [deepcopy(part) for part in content if not _value(part, "_no_save")]
+        else:
+            # AstrBot's history serializer drops temporary parts before their
+            # private markers are lost to provider modality conversion.
+            from astrbot.core.agent.message import dump_messages
+
+            content = dump_messages([user])[0]["content"]
+    except Exception as error:
+        logger.debug("[CompanionV2] 跳过 ACP 历史副本 error_type=%s", type(error).__name__)
+        return None
+    if not content or not isinstance(content, (str, list)):
+        return None
+    saved = {"role": "user", "content": content}
+    return None if is_turn_continuation_message(saved) else saved
+
+
+def _project_model_perception(messages, event, *, provider, model, payload=None):
     """Keep the transient capability hint aligned across both outbound representations."""
     if not isinstance(messages, list) or not messages:
         return messages, payload
     from .core_reply_perception import current_model_hint
 
     try:
-        if provider is None:
-            provider = getattr(runner, "_attempt_provider", None) or getattr(runner, "provider", None)
         hint = current_model_hint(event, provider, model)
     except Exception as error:
         logger.debug("[CompanionV2] 本轮模型感知不可用 error_type=%s", type(error).__name__)
@@ -1770,7 +2583,41 @@ def install_core_reply_wire_projection(
         old_local = getattr(runner, "__dict__", {}).get("_recorded_responses")
 
         async def projected_recorded_responses(payload, *, contexts, streaming, **kwargs):
+            provider = _projection_provider(runner, kwargs.get("provider"))
+            # Earlier AstrBot runners construct the payload inline in _iter_llm_responses.
+            if not callable(getattr(runner, "_model_arguments", None)) and callable(getter):
+                from .core_reply_tool_dispatch import CORE_TOOL_DISPATCH_EXTRA
+                from .core_reply_tool_guard import CORE_TOOL_GUARD_EXTRA, _provider_accepts_tool_choice
+
+                dispatch = getter(CORE_TOOL_DISPATCH_EXTRA)
+                if isinstance(dispatch, dict) and dispatch.get("runner") is runner and not dispatch.get("restored"):
+                    project = dispatch.get("project_banter_arguments")
+                    if callable(project):
+                        payload = project(provider, dict(payload), include_model="model" in payload)
+                guard = getter(CORE_TOOL_GUARD_EXTRA)
+                if (isinstance(guard, dict) and guard.get("runner") is runner and guard.get("group_tool_cap_tripped")
+                        and payload.get("func_tool") is not None and _provider_accepts_tool_choice(provider)):
+                    payload = {**payload, "tool_choice": "none"}
             func_tool = payload.get("func_tool", _UNSET) if isinstance(payload, Mapping) else _UNSET
+            version = getattr(provider, "agy_persisted_user_version", None)
+            agy_history = (
+                type(version) is int
+                and version == 1
+                and any(str(payload.get(key) or "").strip() for key in ("session_id", "conversation_id"))
+                and _is_companion_turn(event)
+            )
+            if agy_history and payload.get("prompt") is None and not payload.get("tool_calls_result"):
+                saved = _agy_persisted_user(contexts, run_context)
+                if saved is not None:
+                    payload = {**payload, "agy_persisted_user": saved}
+            warm_async_available = False
+            if callable(getattr(provider, "text_chat", None)):
+                settings, bound_runtime, session_key = _resolve_compaction_binding(
+                    event, getattr(runner, "req", None), config, compaction_runtime,
+                )
+                if bound_runtime is not None and settings.history.mode == "warm_llm":
+                    is_group, _ = _resolve_scope_info(event, session_key)
+                    warm_async_available = settings.history.is_enabled_for_scope(is_group=is_group)
             projected, stats = project_wire_messages(
                 contexts,
                 event=event,
@@ -1782,14 +2629,30 @@ def install_core_reply_wire_projection(
                 config=config,
                 compaction_runtime=compaction_runtime,
                 layered_image_budget=layered_image_budget,
+                preserve_history_images=agy_history,
+                warm_async_available=warm_async_available,
             )
             # A fallback attempt deliberately omits the primary request's model override.
             projected, payload = _project_model_perception(
-                projected, event, runner, provider=kwargs.get("provider"), model=payload.get("model"),
+                projected, event, provider=provider, model=payload.get("model"),
                 payload=payload,
             )
+            try:
+                from .core_reply_perception import is_group_banter_zero_tool_mode
+
+                if is_group_banter_zero_tool_mode(event) and isinstance(payload, Mapping):
+                    from companion_v2.conversation.group_banter_fast_path import strip_banter_tool_prompt_blocks
+
+                    raw_sys = payload.get("system_prompt")
+                    stripped_sys = strip_banter_tool_prompt_blocks(raw_sys) if isinstance(raw_sys, str) else raw_sys
+                    if stripped_sys != raw_sys or payload.get("func_tool") is not None:
+                        payload = {**payload, "system_prompt": stripped_sys, "func_tool": None}
+            except Exception:
+                pass
             _record_projection_stats(event, stats)
             from .core_reply_thinking_recovery import recover_thinking_only_responses
+            stream_text_chunks: list[str] = []
+            stream_reported_tokens = 0
             async with aclosing(
                 recover_thinking_only_responses(
                     recorded,
@@ -1803,6 +2666,42 @@ def install_core_reply_wire_projection(
                 )
             ) as responses:
                 async for response in responses:
+                    if not warm_async_available:
+                        yield response
+                        continue
+                    chunk_tokens = _response_reported_input_tokens(response, runner)
+                    if chunk_tokens > 0:
+                        stream_reported_tokens = chunk_tokens
+                    if getattr(response, "is_chunk", False):
+                        chunk_txt = _response_raw_chunk_text(response)
+                        if chunk_txt:
+                            stream_text_chunks.append(chunk_txt)
+                        yield response
+                        continue
+                    # AstrBot closes the iterator as soon as it receives the final frame.
+                    try:
+                        scheduled = _maybe_capture_and_schedule_warm_compaction(
+                            raw_contexts=list(contexts),
+                            projected_messages=list(projected),
+                            payload=payload,
+                            final_response=response,
+                            streamed_reply_text="".join(stream_text_chunks),
+                            streamed_input_tokens=stream_reported_tokens,
+                            event=event,
+                            req=getattr(runner, "req", None),
+                            runner=runner,
+                            run_context=run_context,
+                            provider=provider,
+                            config=config,
+                            compaction_runtime=bound_runtime,
+                        )
+                        if scheduled:
+                            _record_projection_stats(event, replace(stats, warm_compaction_scheduled=True))
+                    except Exception:
+                        logger.debug(
+                            "[CompanionV2] 后台热前缀快照采集或调度跳过 event_ref=%s",
+                            _event_ref(event), exc_info=True,
+                        )
                     yield response
 
         setattr(runner, "_recorded_responses", projected_recorded_responses)
@@ -1843,7 +2742,7 @@ def install_core_reply_wire_projection(
             )
             request_model = getattr(getattr(runner, "req", None), "model", None)
             projected, _ = _project_model_perception(
-                projected, event, runner, provider=kwargs.get("provider"),
+                projected, event, provider=_projection_provider(runner, kwargs.get("provider")),
                 model=kwargs.get("model", args[0] if args else request_model),
             )
             _record_projection_stats(event, stats)

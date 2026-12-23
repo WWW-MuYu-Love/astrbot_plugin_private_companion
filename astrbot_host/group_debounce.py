@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from companion_v2.adapters.astrbot.group_mentions import bot_mention_ids, official_mention_targets
+from companion_v2.adapters.astrbot.quotes import align_raw_image_segments, is_qq_sticker_segment
 from companion_v2.conversation.group_debounce_settings import (
     DEFAULTS as GROUP_DEBOUNCE_DEFAULTS,
     GroupDebounceSettings,
@@ -48,6 +49,8 @@ OBSERVED_RESERVE_TTL_SECONDS = 5.0
 MAX_BURST_CONTEXT_CHARS = 1200
 BURST_MERGE_SCOPES = frozenset({"speaker", "group"})
 GROUP_BURST_CONTEXT_EXTRA = "companion_v2_group_burst_context"
+GROUP_DEBOUNCE_SCOPE = "_companion_v2_group_debounce_scope"
+MENTION_IMAGE_WAIT_SECONDS = 2.4
 RECENT_BARE_IMAGE_EXTRA = "_companion_v2_recent_bare_images"
 RECENT_BARE_IMAGE_TTL_SECONDS = 45.0
 RECENT_BARE_IMAGE_MAX_PER_SPEAKER = 2
@@ -329,18 +332,11 @@ def _part_kind(part: Any) -> str:
 
 
 def _is_sticker_raw_segment(seg: Mapping[str, Any]) -> bool:
-    data = seg.get("data")
-    if not isinstance(data, Mapping):
-        return False
-    from .private_debounce import is_sticker_image_subtype
-    sub = data.get("sub_type", data.get("subType"))
-    return is_sticker_image_subtype(sub)
+    return is_qq_sticker_segment(None, seg)
 
 
 def _is_sticker_image_part(part: Any) -> bool:
-    from .private_debounce import is_sticker_image_subtype
-    sub = getattr(part, "subType", getattr(part, "sub_type", None))
-    return is_sticker_image_subtype(sub)
+    return is_qq_sticker_segment(part, None)
 
 
 def group_bare_image_attachments(event, *, account_id=None):
@@ -466,9 +462,17 @@ def apply_group_debounced_merge(event, partition: GroupBurstPartition, *, accoun
         prior_parts = getattr(prior_msg, "message", None)
         if not prior_parts:
             continue
+        prior_image_parts = [part for part in prior_parts if _part_kind(part) == "Image"]
+        prior_raw_segs = align_raw_image_segments(
+            getattr(prior_msg, "raw_message", None), len(prior_image_parts),
+        )
         prior_images = [
-            part for part in prior_parts
-            if _part_kind(part) == "Image" and not _is_sticker_image_part(part) and id(part) not in seen_ids
+            part
+            for idx, part in enumerate(prior_image_parts)
+            if not is_qq_sticker_segment(
+                part, prior_raw_segs[idx] if idx < len(prior_raw_segs) else None,
+            )
+            and id(part) not in seen_ids
         ]
         if prior_images:
             remaining_slots = max(0, MAX_INPUT_IMAGES - existing_image_count - len(carried_images))
@@ -533,6 +537,7 @@ class GroupDebounce(PrivateDebounce):
         self._group_activity: dict[str, deque[float]] = {}
         self._observed_for_reserve: dict[tuple[str, str], float] = {}
         self._burst_owner_priority: dict[str, tuple[int, int]] = {}
+        self._mention_windows: dict[str, tuple[Any, float]] = {}
 
     @property
     def high_intensity_config(self) -> GroupHighIntensityQueueConfig:
@@ -738,6 +743,7 @@ class GroupDebounce(PrivateDebounce):
     def _release_key_if_inactive(self, key: str) -> None:
         pending = self._pending.get(key)
         if pending is None or pending.state in _TERMINAL_STATES:
+            self._mention_windows.pop(key, None)
             self._saturated.discard(key)
             self._burst_owner_priority.pop(key, None)
             target_id, _, sender_id = key.rpartition("\x00")
@@ -890,6 +896,68 @@ class GroupDebounce(PrivateDebounce):
                 self._active_senders.pop(target_id, None)
         if eligible and sender_id:
             self._touch_active_sender(target_id, sender_id)
+
+    def reserve_mention(self, target_id, sender_id, event, text, policy):
+        """Keep a direct @ separate from ordinary speaker text that could replace it."""
+        if not target_id or not sender_id or not policy.enabled:
+            return None
+        key = self._group_key(target_id, sender_id) + "\x00mention"
+        if key in self._pending:
+            self.flush(key)
+            return None
+        return self.reserve(key, event, text, policy_override=policy)
+
+    def open_mention_window(self, reservation, event):
+        pending = reservation.pending
+        if pending.owner is not event or pending.attachments or pending.policy is None:
+            return
+        wait = min(MENTION_IMAGE_WAIT_SECONDS, pending.policy.total_seconds)
+        self._mention_windows[pending.key] = (event, pending.latest_received + wait)
+
+    def _quiet_for(self, pending):
+        window = self._mention_windows.get(pending.key)
+        if window and pending.owner is window[0]:
+            remaining = max(0.0, window[1] - pending.latest_received)
+            if pending.key.endswith("\x00mention"):
+                return remaining
+            return max(remaining, super()._quiet_for(pending))
+        return super()._quiet_for(pending)
+
+    def append_mention_images(self, target_id, sender_id, event):
+        """Offer photos only to a still-collecting @, without restarting its deadline."""
+        if not self._mention_windows or not target_id or not sender_id:
+            return False
+        speaker_key = self._group_key(target_id, sender_id)
+        for key in (speaker_key + "\x00mention", speaker_key, self._burst_group_key(target_id)):
+            window = self._mention_windows.get(key)
+            pending = self._pending.get(key)
+            if not window or pending is None or pending.state != "active" or pending.force_ready:
+                continue
+            owner, deadline = window
+            if (pending.owner is not owner or self._clock() >= deadline
+                    or event_sender_id(owner) != sender_id or event_sender_id(event) != sender_id):
+                continue
+            bare = group_bare_image_attachments(event)
+            if not bare or bare[1] or not _event_message_id(event):
+                return False
+            images = bare[0]
+            if len(extract_bare_image_locators(event)) != len(images):
+                return False
+            if any(_event_message_id(item[0]) == _event_message_id(event) for item in pending.entries):
+                return True
+            if len(pending.attachments) + len(images) > MAX_INPUT_IMAGES:
+                return False
+            self._transfer_attachment_files(images, event, owner)
+            self._sequence += 1
+            pending.tickets.append(self._sequence)
+            pending.entries.append((event, "", getattr(event, "created_at", None)))
+            pending.entry_attachments.append(images)
+            pending.entry_is_sticker.append(False)
+            pending.attachments.extend(images)
+            pending.version += 1
+            pending.wake.set()
+            return True
+        return False
 
     def reserve_group(
         self,
@@ -1157,6 +1225,7 @@ class GroupDebounce(PrivateDebounce):
         self._group_activity.clear()
         self._observed_for_reserve.clear()
         self._burst_owner_priority.clear()
+        self._mention_windows.clear()
         await super().close()
 
 
@@ -1174,27 +1243,16 @@ class RecentBareImageEntry:
 
 
 def _is_animated_sticker_segment(part: Any, raw_part: Mapping[str, Any] | None) -> bool:
-    """Best-effort protocol check to avoid caching market/animated sticker packs as photos."""
-    data = raw_part.get("data") if isinstance(raw_part, Mapping) else None
-    if isinstance(data, Mapping):
-        if data.get("emoji_package_id") or data.get("emoji_id"):
-            return True
-        sub_type = data.get("sub_type")
-        summary = str(data.get("summary") or "").strip()
-        if str(sub_type) == "1" and summary == "[动画表情]":
-            return True
-    sub_attr = getattr(part, "subType", getattr(part, "sub_type", None))
-    summary_attr = str(getattr(part, "summary", "") or "").strip()
-    if str(sub_attr) == "1" and summary_attr == "[动画表情]":
-        return True
-    return False
+    """Protocol check to avoid caching static or animated QQ stickers as bare photos."""
+    return is_qq_sticker_segment(part, raw_part)
 
 
 def extract_bare_image_locators(event: Any) -> tuple[Any, ...]:
     """Extract image locators from a bare-image group message (images only, no readable text).
 
-    Returns an empty tuple if the message carries visible text, replies, or no
-    usable image components. Zero keyword/regex intent lists are used.
+    Returns an empty tuple if the message carries visible text, replies, only
+    protocol-marked QQ stickers, or no usable image components. Zero keyword/regex
+    intent lists are used.
     """
     from astrbot.core.message.components import Image, Plain, Reply
     from companion_v2.adapters.astrbot.quotes import image_locator
@@ -1205,16 +1263,16 @@ def extract_bare_image_locators(event: Any) -> tuple[Any, ...]:
         return ()
 
     raw = getattr(message, "raw_message", None)
-    raw_segments = raw.get("message") if isinstance(raw, Mapping) else None
-    raw_image_segments = [
-        seg for seg in (raw_segments if isinstance(raw_segments, list) else ())
-        if isinstance(seg, Mapping) and seg.get("type") == "image"
-    ]
+    image_count = sum(
+        1 for part in parts
+        if isinstance(part, Image) or _part_kind(part) == "Image"
+    )
+    raw_image_segments = align_raw_image_segments(raw, image_count)
 
     found = []
     image_idx = 0
     for position, part in enumerate(parts):
-        part_kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        part_kind = _part_kind(part)
         if isinstance(part, Reply) or part_kind == "Reply":
             return ()
         if isinstance(part, Plain) or part_kind == "Plain":
@@ -1224,12 +1282,16 @@ def extract_bare_image_locators(event: Any) -> tuple[Any, ...]:
         if isinstance(part, Image) or part_kind == "Image":
             raw_seg = raw_image_segments[image_idx] if image_idx < len(raw_image_segments) else None
             image_idx += 1
-            if _is_animated_sticker_segment(part, raw_seg):
+            if is_qq_sticker_segment(part, raw_seg):
                 continue
             file_ref = getattr(part, "file", None)
             url_ref = getattr(part, "url", None)
             if (isinstance(file_ref, str) and file_ref.strip()) or (isinstance(url_ref, str) and url_ref.strip()):
-                found.append(image_locator(position, file_ref, url_ref))
+                locator = image_locator(position, file_ref, url_ref)
+                if not locator.is_sticker:
+                    found.append(locator)
+        elif is_qq_sticker_segment(part, None):
+            continue
     return tuple(found)
 
 
@@ -1461,24 +1523,42 @@ class GroupRhythmRuntime:
     ):
         """Register a preemptible short watch timer when Laya returns ``action == 'wait'``."""
         from companion_v2.conversation.group_view_rhythm import (
-            DEFAULT_WAIT_WATCH_SECONDS, MAX_CONSECUTIVE_WAITS, ViewDecision,
+            DEFAULT_WAIT_WATCH_SECONDS,
+            MAX_CONSECUTIVE_WAITS,
+            ViewDecision,
+            resolve_talk_value,
         )
 
         key = self._rhythm_key(context)
         self._cancel_silent(key)
         resolved_wait = DEFAULT_WAIT_WATCH_SECONDS if wait_seconds is None else float(wait_seconds)
         resolved_max = MAX_CONSECUTIVE_WAITS if max_consecutive_waits is None else int(max_consecutive_waits)
+        resolved_talk = resolve_talk_value(talk_value, default=0.0)
         # The timer never owns the native event, provider request or chat text.
         event_id = str((prepared or {}).get("event_id") or "")
         callback = on_due or self._on_wake
 
         async def _on_wait_due(gkey: str, watch) -> None:
-            if not self.admission.rhythm.expire_wait(
-                    gkey, wake_at=watch.wake_at, now_ts=self._now().timestamp()):
+            now_epoch = self._now().timestamp()
+            snap = self.admission.rhythm.state_snapshot(gkey)
+            if snap.get("wait_until") != watch.wake_at or watch.wake_at is None or now_epoch < watch.wake_at:
                 return
+            if resolved_talk <= 0.0:
+                if not self.admission.rhythm.expire_wait(gkey, wake_at=watch.wake_at, now_ts=now_epoch):
+                    return
+                decision = ViewDecision(False, "wait_expired", 0.0)
+            else:
+                decision = self.admission.rhythm.check_wait_due(
+                    gkey,
+                    now_ts=now_epoch,
+                    talk_value=resolved_talk,
+                    seed_id=event_id,
+                )
+                if decision.reason in ("no_active_wait", "wait_pending"):
+                    return
             if callback is not None:
                 try:
-                    await callback(context, ViewDecision(False, "wait_expired", 0.0),
+                    await callback(context, decision,
                                    reason="wait_recheck", prepared={"event_id": event_id}, watch=watch)
                 except Exception as error:
                     logger.debug("[CompanionV2] 群聊等待到期复核跳过 error_type=%s", type(error).__name__)
