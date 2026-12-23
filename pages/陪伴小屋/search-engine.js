@@ -369,6 +369,7 @@
     ["法定节假日", "节假日", "节假日调休", "农历", "节气", "holiday_enabled", "holiday_country"],
     ["海外时区", "夏令时", "角色所在地时间", "本地时间策略", "calendar_timezone"],
     ["每日穿搭", "今日穿搭", "衣柜", "多槽位衣柜", "参考图库", "wardrobe"],
+    ["关联人物", "关联人物参考图", "配角参考图", "双人合照参考", "同框参考图", "co_character"],
     ["前台应用摘要", "屏幕上报", "手机画面上报", "screen_upload_enabled", "activity_enabled"],
     ["局域网直连", "手机访问地址", "手机连不上", "手机端连接", "配对令牌", "public_base_url", "Tailscale", "组网地址"],
     ["二维码", "扫码", "扫一扫", "扫码配对", "二维码配对", "配对二维码", "手机扫码", "手机配对", "连接手机", "手机二维码", "companion://pair"],
@@ -1042,9 +1043,6 @@
   const HOST_ONLY_VOICE_COOLDOWN_FIELDS = new Set([
     "private_cooldown_seconds", "group_cooldown_seconds",
   ]);
-  const HOST_ONLY_VOICE_FALLBACK_FIELDS = new Set([
-    "fallback_provider_ids", "ja_fallback_provider_ids",
-  ]);
   const HOST_ONLY_VOICE_BRIDGE_FIELDS = new Set([
     "drift_bridge_mode", "group_ambient_max_stale_seconds", "stream_read_idle_timeout_seconds",
   ]);
@@ -1090,7 +1088,7 @@
     }
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
-      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field) || HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)
+      if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)
           || HOST_ONLY_VOICE_BRIDGE_FIELDS.has(field) || field.startsWith("voice_")) {
         return null;
       }
@@ -1107,6 +1105,12 @@
     }
     if (section === "runtime" && field.startsWith("forward_")) {
       return { group: "forward_intake", field: field.slice("forward_".length) };
+    }
+    if (section === "runtime" && field.startsWith("group_banter_fast_path_")) {
+      return { group: "group_banter_fast_path", field };
+    }
+    if (section === "runtime" && field.startsWith("kv_history_compaction_")) {
+      return { group: "kv_history_compaction", field };
     }
     return null;
   }
@@ -1208,13 +1212,6 @@
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) {
         return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace", targetField: field };
-      }
-      if (HOST_ONLY_VOICE_FALLBACK_FIELDS.has(field)) {
-        return {
-          next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace",
-          selector: "[data-tts-pick], [data-tts-create-toggle], #modelWorkspace",
-          hostConfigHint: "多 TTS 备选故障转移链可在 AstrBot 后台「插件配置 → 回复｜语音强化」中配置，主 TTS 不可用或失败时依次切换；此处可管理与试听各 TTS 语音服务。",
-        };
       }
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
         return {
@@ -1351,19 +1348,39 @@
         };
       }
       if (field.startsWith("post_reply_sticker_")) {
+        const isAdv = field === "post_reply_sticker_min_score"
+          || field === "post_reply_sticker_probability"
+          || field === "post_reply_sticker_aesthetic_min_alignment";
         return {
-          next: "manage", tab: "expression", expressionModule: "expression-reaction",
-          root: "#reactionConfigWorkspace",
-          selector: "#reactionConfigWorkspace",
-          hostConfigHint: "「群聊回复后零额外轮次表情补片」为插件全局配置，可在 AstrBot 后台「插件配置 → 运行」中修改；此处可调整表情包向量与触发参数。",
+          next: "manage", tab: "decision", subtab: "laya", decisionView: "laya", root: "#layaControlCenter",
+          targetField: `runtime.${field}`,
+          selector: isAdv
+            ? `[data-search-key="runtime.${field}"], [data-laya-adv-field="runtime.${field}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter`
+            : `[data-search-key="runtime.${field}"], [data-laya-hub-row="runtime.${field}"], #layaControlCenter`,
         };
       }
-      if (field.startsWith("tool_result_compaction_") || field.startsWith("kv_history_compaction_")) {
+      if (field.startsWith("kv_history_compaction_")) {
+        return {
+          next: "manage", tab: "maintenance", subtab: "cache",
+          root: "#kvCompactionWorkspace",
+          targetField: field,
+          selector: `#kvCompactionWorkspace [data-search-key="runtime.${field}"], #kvCompactionWorkspace [data-wb-field="${field}"], #kvCompactionWorkspace`,
+        };
+      }
+      if (field.startsWith("tool_result_compaction_")) {
         return {
           next: "manage", tab: "maintenance", subtab: "cache",
           root: "#maintenanceWorkspace",
           selector: "#maintenanceWorkspace",
-          hostConfigHint: "工具结果折叠与历史阶梯压缩属于上下文与缓存治理全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+          hostConfigHint: "工具结果折叠属于上下文与缓存治理全局配置，请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        };
+      }
+      if (field.startsWith("group_banter_fast_path_")) {
+        return {
+          next: "manage", tab: "decision", decisionView: "tempo",
+          root: "#groupToolBudgetWorkspace",
+          targetField: field,
+          selector: `#groupToolBudgetWorkspace [data-search-key="runtime.${field}"], #groupToolBudgetWorkspace [data-wb-field="${field}"], #groupBanterFastPathSection`,
         };
       }
       if (field === "group_tool_discovery_enabled") {
@@ -1793,6 +1810,17 @@
         groupTitle: "产出 · 参考素材与衣柜",
         section: "materials",
         sectionTitle: "每日穿搭与参考图库",
+        field: "materials_co_character_ref",
+        label: "关联人物参考图与同框人物信息（co_character）",
+        help: "为双人同框与合照登记关联人物参考图，维护人物姓名、常用称呼与关系备注，与主角色基础身份严格隔离。",
+        aliases: ["关联人物", "关联人物参考图", "关联人物信息", "配角参考图", "双人合照参考", "同框参考图", "co_character"],
+        location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-section="references"], #imageMaterialsWorkspace' },
+      },
+      {
+        group: "materials.surface",
+        groupTitle: "产出 · 参考素材与衣柜",
+        section: "materials",
+        sectionTitle: "每日穿搭与参考图库",
         field: "materials_base_identity_ref",
         label: "基础身份参考图与多槽位衣柜条目管理",
         help: "指定角色画图时的基础身份立绘参考，并维护日常多槽位衣柜装扮条目。",
@@ -2031,6 +2059,28 @@
         help: "前台实时聊天车道允许同时发起的 Laya 决策并发上限（1–32，默认 8）。",
         aliases: ["前台并发上限", "前台并行决策槽位", "Laya 前台并发", "并发槽位", "foreground_max_concurrency", "laya.foreground_max_concurrency", "laya", "jev", "决策模型"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="foreground_max_concurrency"]' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_max_questions_per_request", path: "laya.max_questions_per_request",
+        label: "Laya 单次判断问题数上限",
+        help: "0 = 自动适配；超限时自动并行拆批不丢问题。高容量判断模型（如 Google decision-2）可提高到 32–256。",
+        aliases: ["单次判断问题数上限", "单次问题上限", "最大问题数", "并行拆批", "问题数上限", "decision-2", "Jev 422", "max_questions_per_request", "laya.max_questions_per_request", "laya", "jev", "决策模型"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="max_questions_per_request"]' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
+        section: "laya",
+        sectionTitle: "Laya 决策模型",
+        field: "laya_max_batch_tokens", path: "laya.max_batch_tokens",
+        label: "Laya 单次判断批量总 Token 预算",
+        help: "0 = 自动（问题上限 ≤ 16 时按 24000 预留安全余量防 Jev 422，> 16 时不人为限制）；可自定义 0–1000000。",
+        aliases: ["单次判断批量总 Token 预算", "批量总Token预算", "批量Token预算", "判断Token预算", "Jev 422", "max_batch_tokens", "laya.max_batch_tokens", "laya", "jev", "决策模型"],
+        location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="max_batch_tokens"]' },
       },
       {
         group: "models.tab",
@@ -2360,6 +2410,39 @@
         help: "管理全局语义索引、语义向量策略与观察素材分类。",
         aliases: ["语义目录", "全局语义策略", "语义素材", "语义索引"],
         location: { next: "manage", tab: "learning", subtab: "semantic", root: "#semanticLearningWorkspace" },
+      },
+      {
+        group: "semantic.page",
+        groupTitle: "表达",
+        section: "expression-reaction",
+        sectionTitle: "表情配图",
+        field: "vision_review_engine",
+        label: "识图复核方式（多模态判断模型 / 视觉对话模型 / 纯文本复核）",
+        help: "控制发送表情前的识图复核引擎：自动选择（优先多模态判断模型、边界交由视觉模型复核）、仅多模态判断模型、仅视觉对话模型或仅纯文本判断模型。",
+        aliases: ["识图复核方式", "表情复核引擎", "多模态判断复核", "表情视觉审查方式", "Jev 表情复核", "vision_review_engine"],
+        location: { next: "manage", tab: "expression", expressionModule: "expression-reaction", root: "#semanticExpressionWorkspace", selector: '[data-semantic-field="vision_review_engine"], select[name="vision_review_engine"]' },
+      },
+      {
+        group: "semantic.page",
+        groupTitle: "表达",
+        section: "expression-reaction",
+        sectionTitle: "表情配图",
+        field: "vision_review_provider",
+        label: "视觉复核模型（表情发送前识图复核主模型）",
+        help: "指定表情发送前视觉复核使用的主视觉模型，留空时沿用视觉与词义分析模型。",
+        aliases: ["视觉复核模型", "表情视觉审查主模型", "识图复核模型", "vision_review_provider"],
+        location: { next: "manage", tab: "expression", expressionModule: "expression-reaction", root: "#semanticExpressionWorkspace", selector: '[data-semantic-field="vision_review_provider"], select[name="vision_review_provider"]' },
+      },
+      {
+        group: "semantic.page",
+        groupTitle: "表达",
+        section: "expression-reaction",
+        sectionTitle: "表情配图",
+        field: "vision_review_fallback_provider",
+        label: "视觉复核备用模型（表情发送前识图复核备用）",
+        help: "当视觉复核主模型超时或失败时自动切换的备用视觉模型。",
+        aliases: ["视觉复核备用模型", "表情视觉审查备用模型", "识图复核备用模型", "vision_review_fallback_provider"],
+        location: { next: "manage", tab: "expression", expressionModule: "expression-reaction", root: "#semanticExpressionWorkspace", selector: '[data-semantic-field="vision_review_fallback_provider"], select[name="vision_review_fallback_provider"]' },
       },
       /* 4g. self-review-page.js */
       {
@@ -2808,6 +2891,25 @@
           next: "manage", tab: "models", modelsTab: "image",
           root: "#modelWorkspace",
           selector: '[data-img-config-field="network.proxy_api_requests"], [data-collapsible-id="models.image-advanced"]',
+        },
+      },
+      {
+        group: "models.surface",
+        groupTitle: "模型与连接 · 生图模型",
+        section: "image_routing",
+        sectionTitle: "生图容灾与审核回退",
+        field: "content_policy_fallback",
+        label: "内容审核退回时自动切换异构备用路线",
+        help: "开启后，当主路线触发上游内容审核误杀时，自动跳过同型号中转并尝试其他模型家族或 NAI 备用路线，默认关闭。",
+        aliases: [
+          "内容审核退回", "内容审核退回时自动切换异构备用路线", "审核误杀回退",
+          "内容审核自动切换", "异构备用路线", "生图审核回退", "安全审核切换备用",
+          "content_policy_fallback", "native_v2.output.content_policy_fallback",
+        ],
+        location: {
+          next: "manage", tab: "models", modelsTab: "image",
+          root: "#modelWorkspace",
+          selector: '[data-img-config-field="content_policy_fallback"], [data-img-policy-card]',
         },
       },
       {

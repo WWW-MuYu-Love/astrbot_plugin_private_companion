@@ -10,7 +10,7 @@ window.CompanionOutputPage=(()=>{
   const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭","qzone.life_image":"空间配图"};
   const ALBUM_BATCH_PAGES=3;
   const ALBUM_FULL_CACHE_MAX=12;
-  const REFERENCE_ROLES=[["identity","身份"],["outfit","穿搭"],["pose","姿态"],["scene","场景"],["style","风格"],["background","背景"],["continuity","连续性"],["edit_source","编辑源"],["edit_mask","编辑遮罩"]];
+  const REFERENCE_ROLES=[["identity","身份"],["co_character","关联人物"],["outfit","穿搭"],["pose","姿态"],["scene","场景"],["style","风格"],["background","背景"],["continuity","连续性"],["edit_source","编辑源"],["edit_mask","编辑遮罩"]];
   const ERRORS={model_image_output_unavailable:"生图伴侣尚未加载，请更新插件并重新读取状态。",
     model_image_output_conflict:"配置已在其他页面更新，请重新读取后核对。",
     model_image_output_busy:"正在执行生图任务，请等待当前任务结束后保存。",
@@ -838,9 +838,12 @@ window.CompanionOutputPage=(()=>{
     const refOutfitLabels={home:"居家服",daily:"日常服",uniform:"制服",formal:"正式礼服",swim:"泳装",custom:"其他"};
     const refRoleTags=isReference?[
       ...(refUsage?.base_identity?['<span class="output-album-lightbox-tag is-role">基础身份</span>']:[]),
+      ...(refRoles.includes("co_character")&&refUsage?.subject_name?[`<span class="output-album-lightbox-tag is-role">关联人物 · ${esc(refUsage.subject_name)}</span>`]:[]),
       ...refRoles.map(role=>`<span class="output-album-lightbox-tag">${esc(refRoleLabels[role]||role)}</span>`),
     ].join(""):"";
     const refContextParts=isReference?[
+      refUsage?.subject_name?`关联人物：${refUsage.subject_name}${refUsage?.subject_relation?`（${refUsage.subject_relation}）`:""}`:"",
+      Array.isArray(refUsage?.subject_aliases)&&refUsage.subject_aliases.length?`常用称呼：${refUsage.subject_aliases.join("、")}`:"",
       refUsage?.outfit_category&&refOutfitLabels[refUsage.outfit_category]?`服装：${refOutfitLabels[refUsage.outfit_category]}`:"",
       Array.isArray(refUsage?.scenes)&&refUsage.scenes.length?`适用场景：${refUsage.scenes.join("、")}`:"",
       Array.isArray(refUsage?.times)&&refUsage.times.length?`适用时间：${refUsage.times.join("、")}`:"",
@@ -1045,23 +1048,34 @@ window.CompanionOutputPage=(()=>{
         try{
           const data=await product().request("POST",endpoint+"/hide",{image_ids:imageIds});
           if(!live(id))return;
-          const removed=new Set(imageIds);albumItems=albumItems.filter(item=>!removed.has(item.image_id));
-          for(const imageId of imageIds){albumSelectedIds.delete(imageId);evictFullImage(imageId);}
           const removedCount=Number(data?.hidden)||imageIds.length;
-          const matchedSource=albumSources.find(source=>source.endpoint===endpoint);
-          if(matchedSource&&typeof matchedSource.total==="number")matchedSource.total=Math.max(0,matchedSource.total-removedCount);
+          forgetAlbumItems(endpoint, imageIds, removedCount);
           count+=removedCount;
         }catch(error){errors.push(ERRORS[error?.code]||error?.message||"隐藏失败");}
         if(!live(id))return;
       }
-      if(!albumItems.some(item=>item.image_id===albumSelectedId)){albumSelectedId="";albumZoomed=false;}
-      syncAlbumSelectedIndex();
-      albumTotal=computeAlbumTotal(albumSources);
       albumError=errors.join("；");
       albumNotice=`已在图库隐藏 ${count} 张图片。${albumError?`部分隐藏未确认。${albumError}`:""}`;
-      updatePreviewFromAlbum();
     }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"隐藏失败";albumNotice=albumError;}}
     finally{if(live(id)){albumBusy="";renderAlbum();}}
+  }
+  function forgetAlbumItems(endpoint, ids, removedCount) {
+    const removed = new Set(ids);
+    const before = albumItems.length;
+    albumItems = albumItems.filter(item => item._albumEndpoint !== endpoint || !removed.has(item.image_id));
+    for (const id of removed) {
+      albumSelectedIds.delete(id);
+      evictFullImage(id);
+    }
+    const source = albumSources.find(item => item.endpoint === endpoint);
+    if (source && typeof source.total === "number") {
+      source.total = Math.max(0, source.total - (removedCount ?? (before - albumItems.length)));
+    }
+    if (removed.has(albumSelectedId)) { albumSelectedId = ""; albumZoomed = false; }
+    syncAlbumSelectedIndex();
+    albumTotal = computeAlbumTotal(albumSources);
+    updatePreviewFromAlbum();
+    renderAlbum();
   }
   async function cleanupAlbumCopies(){
     if(albumBusy||!visibleSelectedIds().length)return;
@@ -2807,5 +2821,5 @@ window.CompanionOutputPage=(()=>{
     disconnectWorksObserver();
     if(worksAutoLoader)worksAutoLoader.refresh(null);
   }
-  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,openLightboxList,refreshObservability,showWorks,hideWorks,syncAuthoringSummary,configUpdated:renderScenePresets};
+  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),forgetAlbumItems,openLightbox,openLightboxList,refreshObservability,showWorks,hideWorks,syncAuthoringSummary,configUpdated:renderScenePresets};
 })();
