@@ -34,6 +34,7 @@ import re
 from time import perf_counter
 from types import SimpleNamespace
 from typing import Any
+import unicodedata
 
 from companion_v2.conversation.text_processing import mask_markdown_code
 from companion_v2.decision.prototype_router import (
@@ -406,6 +407,7 @@ def detect_suppressor_signals(
     turn_intent_bundle: Any = None,
     prototype_router: SemanticPrototypeRouter | None = None,
     query_vector: Any = None,
+    modality: str = "all",
 ) -> tuple[str, ...]:
     """Tier 1 (0ms) zero-wordlist suppressor detector for stickers / random voice flips.
 
@@ -413,8 +415,10 @@ def detect_suppressor_signals(
     1. Pure syntax/structural checks (fenced code, code lines, JSON blocks, stack traces,
        lengthy structured Markdown replies).
     2. A-class hard safety crisis floor (``has_hard_crisis_signal``).
-    3. ``TurnIntentBundle.turn_posture`` (``serious``/``distressed``/``hostile``),
-       falling back offline to ``SemanticPrototypeRouter`` (Fail-Open).
+    3. ``TurnIntentBundle.turn_posture``: for spoken ``voice``, only ``hostile``
+       hard-mutes voice (``distressed``/``serious`` comfort keeps voice available);
+       for stickers/all, ``serious``/``distressed``/``hostile`` all suppress
+       lighthearted reactions. Falls back offline to ``SemanticPrototypeRouter`` (Fail-Open).
     """
     user = _normalize_gate_text(str(user_text or ""))
     reply = _normalize_gate_text(str(reply_text or ""))
@@ -431,10 +435,12 @@ def detect_suppressor_signals(
         tags.append("stack_trace")
 
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    normalized_modality = str(modality or "all").strip().lower()
     if has_hard_crisis_signal(combined_primary or intent_clean):
         tags.append("serious_conflict")
     elif bundle is not None and bundle.is_authoritative and bundle.has_head("turn_posture"):
-        if bundle.turn_posture in {"serious", "distressed", "hostile"}:
+        blocked_postures = {"hostile"} if normalized_modality == "voice" else {"serious", "distressed", "hostile"}
+        if bundle.turn_posture in blocked_postures:
             tags.append("serious_conflict")
     else:
         route = _route_offline_multimodal_intent(
@@ -554,6 +560,7 @@ def evaluate_voice_turn_gate(
         turn_intent_bundle=active_bundle,
         prototype_router=prototype_router,
         query_vector=query_vector,
+        modality="voice",
     )
     if tags:
         return GateDecision(
@@ -575,15 +582,6 @@ def evaluate_voice_turn_gate(
             reply_form=reply_form,
             elapsed_ms=elapsed(),
         )
-    if reply_style == "serious":
-        return GateDecision(
-            False,
-            "laya_reply_style_serious",
-            "laya_reply_form",
-            resolved_engine,
-            reply_form=reply_form,
-            elapsed_ms=elapsed(),
-        )
     trigger_mode = getattr(policy, "trigger_mode", "") if policy is not None else ""
     if reply_form == "text" and (random_flip or trigger_mode == "adaptive"):
         return GateDecision(
@@ -595,6 +593,63 @@ def evaluate_voice_turn_gate(
             elapsed_ms=elapsed(),
         )
     return GateDecision(True, "tier1_pass", "default_allow", resolved_engine, reply_form=reply_form, elapsed_ms=elapsed())
+
+
+def _effective_speech_char_count(reply_text: Any, *, policy=None) -> int:
+    """Count meaningful characters after removing voice tags, control markers, whitespace, and punctuation."""
+    if not isinstance(reply_text, str) or not reply_text:
+        return 0
+    from companion_v2.conversation.segment_control import controlled_parts
+    from companion_v2.conversation.voice_reply import VoiceReplyPolicy, separate_spoken, strip_voice_markup
+
+    if "<pc_tts" in reply_text.lower() or "＜pc_tts" in reply_text.lower():
+        if isinstance(policy, VoiceReplyPolicy):
+            cleaned, _ = separate_spoken(reply_text, policy)
+        else:
+            cleaned = strip_voice_markup(reply_text)
+    else:
+        cleaned = strip_voice_markup(reply_text)
+    parts, _ = controlled_parts(cleaned)
+    visible = "".join(parts)
+    return sum(
+        1
+        for ch in visible
+        if not ch.isspace() and unicodedata.category(ch)[0] not in ("P", "Z", "C")
+    )
+
+
+def _is_sleep_aid_or_asmr_protected(
+    *,
+    reply_text: Any,
+    policy=None,
+    signals: Mapping[str, str] | None = None,
+    bundle: Any = None,
+) -> bool:
+    """Return True for ASMR/whisper/comfort turns that should stay exempt from short-text voice skipping."""
+    if policy is not None and getattr(policy, "asmr_enabled", False) and getattr(policy, "asmr_mode", "") == "always":
+        return True
+    if isinstance(signals, Mapping) and signals.get("reply_intent") == "comfort":
+        return True
+    coerced = coerce_turn_intent_bundle(bundle)
+    if coerced is not None and coerced.is_authoritative:
+        if coerced.has_head("turn_posture") and coerced.turn_posture == "distressed":
+            return True
+        if coerced.has_head("reply_intent") and coerced.reply_intent == "comfort":
+            return True
+        if coerced.has_head("private_closing_intent") and coerced.private_closing_intent == "playful_goodnight":
+            return True
+    if isinstance(reply_text, str) and reply_text:
+        from companion_v2.conversation.voice_reply import _ASMR_MARKUP_CUE_RE, speech_delivery_cue
+
+        cue = speech_delivery_cue(reply_text)
+        if (
+            getattr(cue, "is_asmr", False)
+            or getattr(cue, "mode", "normal") == "asmr"
+            or getattr(cue, "closeness", "normal") in {"close", "whisper"}
+            or bool(_ASMR_MARKUP_CUE_RE.search(reply_text))
+        ):
+            return True
+    return False
 
 
 def evaluate_voice_delivery_gate(
@@ -655,11 +710,12 @@ def evaluate_voice_delivery_gate(
         turn_intent_bundle=active_bundle,
         prototype_router=prototype_router,
         query_vector=query_vector,
+        modality="voice",
     )
     if tags:
         # Preserve explicitly authored spoken spans outside fenced code ONLY when the
         # sole signal is a code block in a model-tagged reply (e.g. prose + short example),
-        # while still suppressing stack traces, technical troubleshooting, serious conflict,
+        # while still suppressing stack traces, technical troubleshooting, hostile conflict,
         # and lengthy structured explanations or plain-mode code reading.
         if authored_spans and set(tags) <= {"code_block", "lengthy_structured_explanation"}:
             masked_prose = _normalize_gate_text(mask_markdown_code(reply_text))
@@ -684,15 +740,28 @@ def evaluate_voice_delivery_gate(
             reply_form=reply_form,
             elapsed_ms=elapsed(),
         )
-    if reply_style == "serious":
+
+    min_speech_chars = int(getattr(policy, "min_speech_chars", 0) or 0) if policy is not None else 0
+    if (
+        min_speech_chars > 0
+        and getattr(policy, "trigger_mode", "") != "request"
+        and not _is_sleep_aid_or_asmr_protected(
+            reply_text=reply_text,
+            policy=policy,
+            signals=signals,
+            bundle=active_bundle,
+        )
+        and _effective_speech_char_count(reply_text, policy=policy) < min_speech_chars
+    ):
         return GateDecision(
             False,
-            "laya_reply_style_serious",
-            "laya_reply_form",
+            "short_reply_below_min_speech_chars",
+            "tier1_rule",
             resolved_engine,
             reply_form=reply_form,
             elapsed_ms=elapsed(),
         )
+
     return GateDecision(True, "tier1_pass", "default_allow", resolved_engine, reply_form=reply_form, elapsed_ms=elapsed())
 
 

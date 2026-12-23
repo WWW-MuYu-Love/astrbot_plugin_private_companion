@@ -41,21 +41,11 @@ S3_PRO_DIRECTION = (
     "一句内自然混用多种语言时省略 lang。"
 )
 
-# 极简活人模式（prompt_minimal_persona_mode=True 且未手动覆写语音提示词时）使用的无重复紧凑版：
-# 默认常量 100% 原样保留以保护既有单测与普通中档模型；紧凑版仅消除跨段车轱辘复读，100% 保留全部防呆底线。
-SLIM_DRAMA_DIRECTION = (
-    "Drama 3 表演：仅在 <pc_tts> 内少量点缀；整句语气与停顿呼吸只用方括号（如 [温柔贴近]、[轻笑]、[pause]，"
-    "禁写 <pause>/<breath>，勿把动作旁白当台词念；真唱/哼时才试写实验词 [singing]/[哼唱]），"
-    "局部词句用成对 <whisper>、<soft>、<emphasis>、<fast>、<slow>、<stress>、<forceful> 在同一 <pc_tts> 内闭合"
-    "（如 <pc_tts>[轻声安慰]没关系，<soft>慢慢来。</soft></pc_tts>）。"
-    "控制标记绝不漏进译文或标签外正文，保持本轮语种与单一声线。"
-)
-
-SLIM_S3_PRO_DIRECTION = (
-    "Fish Audio S3 Pro 朗读：情绪变化处可在 <pc_tts> 内写简短方括号指令（如 [忍着笑]、[语气放轻]）；"
-    "局部词句用成对 <whisper>、<soft>、<emphasis>、<stress>、<fast>、<slow>、<forceful> 在同一 <pc_tts> 内闭合（局部只给一种语气）。"
-    "控制标记绝不写进译文或标签外正文，保持角色单一声线与常见日期数字写法；单语日语（尤其纯汉字短句如大丈夫）必标 lang=\"ja\"，单句多语混说省去 lang。"
-)
+# 极简活人模式（prompt_minimal_persona_mode=True）不再删改 Drama 3 / S3 Pro 的自然语言表演指令：
+# 压缩方括号示例与语种自由度说明会显著降低模型主动产出自然语言表演指令的频率；
+# 保留旧符号名指向完整版，避免破坏外部导入。
+SLIM_DRAMA_DIRECTION = DRAMA_DIRECTION
+SLIM_S3_PRO_DIRECTION = S3_PRO_DIRECTION
 
 
 _VOICE_RULES_SHARED = (
@@ -77,6 +67,8 @@ VOICE_RULES_FOREIGN_TRANSLATION = (
     "同一句话只写这一组配对，禁止先写一遍中文正文、再补 <pc_tts>…</pc_tts> 和中文译文，"
     "也不要把中文译文用括号或「翻译：」「译文：」等标题包起来。"
     "分段时每段各自按「<pc_tts>外语</pc_tts>中文译文」配对，不要先写完所有纯文字再把 <pc_tts> 堆在末尾。"
+    "当本轮回复本身很短（哪怕只有 1 个字、一个标点或几个字的口语短反应）时，对应的外语配音台词也保持同样简短自然的日常口语即可"
+    "（如日语可用「ん」「は？」「別に」「ふーん」等极短口语），无需为了凑配音强行补词拉长成完整书面长句。"
     + _VOICE_RULES_SHARED
 )
 
@@ -87,7 +79,8 @@ SLIM_VOICE_RULES = (
 )
 
 SLIM_VOICE_RULES_FOREIGN_TRANSLATION = (
-    "每段按「<pc_tts>目标外语</pc_tts>自然中文译文」紧接配对（译文不加括号或「翻译：」标题，禁先写中文再补 <pc_tts> 或把标签堆末尾）。"
+    "每段按「<pc_tts>目标外语</pc_tts>自然中文译文」紧接配对（译文不加括号或「翻译：」标题，禁先写中文再补 <pc_tts> 或把标签堆末尾；"
+    "回复哪怕只有 1 个字或极短口语反应时，外语台词同样保持简短自然日常口语（如「ん」「は？」「別に」「ふーん」），无需为凑配音补词拉长）。"
 )
 
 INDEXTTS_DIRECTION = (

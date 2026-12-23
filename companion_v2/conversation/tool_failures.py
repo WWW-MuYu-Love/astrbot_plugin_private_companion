@@ -43,7 +43,7 @@ _INPUT_CODES = frozenset({
     "qzone_scene_invalid", "qzone_topic_confidence_invalid", "qzone_request_invalid",
     "qzone_image_invalid",
     "missing_edit_source", "native_reference_missing", "invalid_image_arguments",
-    "invalid_aspect_ratio", "invalid_image_characters",
+    "invalid_aspect_ratio", "invalid_preferred_route", "invalid_image_characters",
     "invalid_subject_mode", "invalid_image_intent",
     "invalid_prompt", "invalid_negative_prompt", "invalid_reference_ids",
     "invalid_reference_indices", "invalid_reference_roles", "invalid_mask_reference_indices",
@@ -67,6 +67,7 @@ _IMAGE_WORKFLOW_CODES = frozenset({
 _IMAGE_BACKEND_REJECTED_CODES = frozenset({
     "comfyui_rejected", "sd_webui_rejected", "native_endpoint_rejected", "native_endpoints_rejected",
 })
+IMAGE_CONTENT_POLICY_DETAIL = "content_policy_rejected"
 
 
 def retry_disposition_for(error_code, state):
@@ -99,6 +100,18 @@ def failure_guidance(error_code, state, *, action, upstream_detail=""):
     """Only static messages and sanitized refusal reasons reach the model."""
     if state == "succeeded":
         return {}
+    if action.startswith("diagnostics.") and state == "failed":
+        if error_code in ("scope_not_granted", "authorization_denied", "core_access_required"):
+            return {
+                "reason": "当前账号缺少目标范围的操作权限。",
+                "next_step": "说明具体被拒的操作。查询配置需要该范围的读取权限，生成和确认建议还需写入权限。请有权限的账号在原角色私聊中操作。",
+            }
+        if error_code in ("diagnostic_report_expired", "diagnostic_evidence_changed",
+                          "diagnostic_report_unavailable", "repair_configuration_evidence_required"):
+            return {
+                "reason": "这次配置建议缺少有效的检查依据。",
+                "next_step": "重新检查要修改的配置字段，使用新报告的 report_id 和当前值生成建议。",
+            }
     disposition = retry_disposition_for(error_code, state)
     clean_detail = sanitize_upstream_detail(upstream_detail) if state == "failed" else ""
     if action == "phone.task.start" and state == "failed":
@@ -189,6 +202,14 @@ def failure_guidance(error_code, state, *, action, upstream_detail=""):
                 "next_step": "请告知用户 ComfyUI 工作流执行失败，建议在陪伴小屋的生图模型页点击连通探测与回执诊断查看具体报错节点。",
             }
         if error_code in _IMAGE_BACKEND_REJECTED_CODES:
+            if clean_detail == IMAGE_CONTENT_POLICY_DETAIL:
+                return {
+                    "reason": "本次请求触发了当前生图路线的内容审核拦截，已被上游退回，未生成图片。",
+                    "next_step": (
+                        "本轮请停止自动重试，按角色语气自然告知对方这次画面描述或参考图触发了当前生图路线的内容审核拦截，"
+                        "可建议稍微调整画面描述，或明确指定换用其他已启用的画风/生图路线后再试；不要误报为生图后端故障。"
+                    ),
+                }
             return {
                 "reason": "生图后端拒绝了本次请求，未生成图片。",
                 "next_step": "本轮请停止自动重试，如实告知对方生图后端退回了本次请求；如需排查可在陪伴小屋查看生图端点与回执诊断。",
