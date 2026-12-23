@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 from dataclasses import replace
 import hashlib
 import importlib.util
@@ -338,11 +340,354 @@ def get_all_laya_breaker_statuses(
 
 
 def reset_laya_circuit_breakers() -> None:
-    """Clear all endpoint circuit breaker states and lane semaphores (config save, shutdown, or tests)."""
+    """Clear all endpoint circuit breaker states, lane semaphores, and learned chunking caps."""
     with _BREAKER_LOCK:
         _ENDPOINT_BREAKERS.clear()
     with _LANE_SEMAPHORE_LOCK:
         _LANE_SEMAPHORES.clear()
+    reset_laya_adaptive_caps()
+    reset_multimodal_capability_cache()
+
+
+_MULTIMODAL_CAP_LOCK = threading.Lock()
+_MULTIMODAL_UNSUPPORTED_TTL_SECONDS = 1800.0
+_MULTIMODAL_UNSUPPORTED_ENDPOINTS: dict[tuple[str, str, str, str], float] = {}
+_SYSTEMONE_ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
+
+
+def reset_multimodal_capability_cache() -> None:
+    """Clear negative multimodal image capability cache entries."""
+    with _MULTIMODAL_CAP_LOCK:
+        _MULTIMODAL_UNSUPPORTED_ENDPOINTS.clear()
+
+
+def is_multimodal_image_unsupported(
+    key: tuple[str, str, str, str],
+    *,
+    now: float | None = None,
+) -> bool:
+    """Return True if an endpoint was recently observed rejecting image decision payloads."""
+    ts = monotonic() if now is None else float(now)
+    with _MULTIMODAL_CAP_LOCK:
+        expires_at = _MULTIMODAL_UNSUPPORTED_ENDPOINTS.get(key)
+        if expires_at is None:
+            return False
+        if ts >= expires_at:
+            _MULTIMODAL_UNSUPPORTED_ENDPOINTS.pop(key, None)
+            return False
+        return True
+
+
+def mark_multimodal_image_unsupported(
+    key: tuple[str, str, str, str],
+    *,
+    ttl_seconds: float = _MULTIMODAL_UNSUPPORTED_TTL_SECONDS,
+    now: float | None = None,
+) -> None:
+    """Cache negative image-decision capability for an endpoint instance to avoid repeated 422s."""
+    ts = monotonic() if now is None else float(now)
+    with _MULTIMODAL_CAP_LOCK:
+        _MULTIMODAL_UNSUPPORTED_ENDPOINTS[key] = ts + max(1.0, float(ttl_seconds))
+
+
+def clear_multimodal_image_unsupported(key: tuple[str, str, str, str]) -> None:
+    """Clear any cached negative image-decision flag after a successful multimodal call."""
+    with _MULTIMODAL_CAP_LOCK:
+        _MULTIMODAL_UNSUPPORTED_ENDPOINTS.pop(key, None)
+
+
+def _is_image_unsupported_error(error: object, *, question_count: int = 1) -> bool:
+    """Detect deterministic 400/415/422 errors explicitly indicating an endpoint rejects image inputs.
+
+    Generic single-image validation failures (such as a malformed/unsupported format
+    returning ``JEV_INVALID_REQUEST``) must NOT poison the endpoint-wide negative
+    capability cache.
+    """
+    code = str(getattr(error, "code", "") or "")
+    if code == "laya_multimodal_unsupported":
+        return True
+    status = error_http_status(error)
+    if status not in {400, 415, 422}:
+        return False
+    detail = str(getattr(error, "reason", error) or "").lower()
+    if any(marker in detail for marker in ("rate limit", "too many", "busy", "quota", "auth", "token")):
+        return False
+    if "只能包含一个问题" in detail or "single question" in detail:
+        return False
+    explicit_unsupported_markers = (
+        "extra_forbidden",
+        "unknown field",
+        "unexpected field",
+        "unrecognized field",
+        "unsupported field",
+        "not support image",
+        "does not support image",
+        "image is not supported",
+        "images are not supported",
+        "image not supported",
+        "multimodal not supported",
+        "vision not supported",
+        "不支持图片",
+        "不支持图像",
+        "不支持多模态",
+        "未知字段",
+    )
+    if any(marker in detail for marker in explicit_unsupported_markers):
+        return True
+    has_image_word = any(
+        w in detail for w in ("image", "vision", "multimodal", "图片", "图像", "多模态")
+    )
+    has_reject_word = any(
+        w in detail for w in ("unsupported", "not supported", "forbidden", "unknown", "unrecognized", "不支持")
+    )
+    return bool(has_image_word and has_reject_word)
+
+
+AUTO_DEFAULT_MAX_QUESTIONS = 16
+AUTO_DEFAULT_MAX_BATCH_TOKENS = 24_000
+QUESTION_TEMPLATE_OVERHEAD_TOKENS = 120
+SINGLE_QUESTION_SAFE_STATE_TOKENS = 6_500
+ADAPTIVE_CAP_TTL_SECONDS = 1800.0
+MAX_ADAPTIVE_BISECTION_DEPTH = 4
+_ADAPTIVE_CAP_LOCK = threading.Lock()
+_ADAPTIVE_ENDPOINT_CAPS: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
+
+def reset_laya_adaptive_caps() -> None:
+    """Clear all soft per-endpoint adaptive chunking caps."""
+    with _ADAPTIVE_CAP_LOCK:
+        _ADAPTIVE_ENDPOINT_CAPS.clear()
+
+
+def get_laya_adaptive_cap(
+    key: tuple[str, str, str, str],
+    *,
+    now: float | None = None,
+) -> tuple[int | None, int | None] | None:
+    """Return unexpired ``(max_questions, max_batch_tokens)`` learned for an endpoint."""
+    ts = monotonic() if now is None else float(now)
+    with _ADAPTIVE_CAP_LOCK:
+        entry = _ADAPTIVE_ENDPOINT_CAPS.get(key)
+        if entry is None:
+            return None
+        if ts >= float(entry.get("expires_at", 0.0)):
+            _ADAPTIVE_ENDPOINT_CAPS.pop(key, None)
+            return None
+        return entry.get("max_questions"), entry.get("max_batch_tokens")
+
+
+def record_laya_adaptive_cap(
+    key: tuple[str, str, str, str],
+    *,
+    max_questions: int | None = None,
+    max_batch_tokens: int | None = None,
+    ttl_seconds: float = ADAPTIVE_CAP_TTL_SECONDS,
+    now: float | None = None,
+) -> tuple[int | None, int | None]:
+    """Softly remember a tighter per-endpoint question or batch-token cap with TTL decay."""
+    ts = monotonic() if now is None else float(now)
+    with _ADAPTIVE_CAP_LOCK:
+        existing = _ADAPTIVE_ENDPOINT_CAPS.get(key)
+        if existing is not None and ts >= float(existing.get("expires_at", 0.0)):
+            existing = None
+        prev_q = existing.get("max_questions") if existing else None
+        prev_bt = existing.get("max_batch_tokens") if existing else None
+        next_q = prev_q
+        if isinstance(max_questions, int) and max_questions > 0:
+            next_q = max_questions if prev_q is None else min(prev_q, max_questions)
+        next_bt = prev_bt
+        if isinstance(max_batch_tokens, int) and max_batch_tokens > 0:
+            next_bt = max_batch_tokens if prev_bt is None else min(prev_bt, max_batch_tokens)
+        _ADAPTIVE_ENDPOINT_CAPS[key] = {
+            "max_questions": next_q,
+            "max_batch_tokens": next_bt,
+            "expires_at": ts + max(1.0, float(ttl_seconds)),
+        }
+        return next_q, next_bt
+
+
+def estimate_decision_tokens(text: str) -> int:
+    """Conservative tokenizer-free estimate tailored to CJK + JSON decision payloads."""
+    if not text:
+        return 0
+    non_ascii = sum(1 for ch in text if ord(ch) >= 128)
+    ascii_cnt = len(text) - non_ascii
+    return max(1, int(non_ascii * 1.0 + ascii_cnt * 0.35 + 0.5))
+
+
+def _estimate_question_spec_tokens(spec: Any) -> int:
+    try:
+        serialized = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        serialized = str(spec)
+    return estimate_decision_tokens(serialized) + QUESTION_TEMPLATE_OVERHEAD_TOKENS
+
+
+def estimate_chunk_batch_tokens(state_text: str, questions: Mapping[str, Any]) -> int:
+    """Estimate total batched tokens ``sum(state_tokens + question_i_tokens + overhead)``."""
+    state_tokens = estimate_decision_tokens(state_text)
+    return sum(state_tokens + _estimate_question_spec_tokens(spec) for spec in questions.values())
+
+
+def resolve_chunking_limits(
+    *,
+    configured_max_questions: int = 0,
+    configured_max_batch_tokens: int = 0,
+    provider_max_questions: int | None = None,
+    learned_cap: tuple[int | None, int | None] | None = None,
+) -> tuple[int, int | None]:
+    """Resolve ``(effective_max_questions, effective_max_batch_tokens)`` honoring ``0 = auto``.
+
+    When ``configured_max_questions > 16`` (or the provider advertises ``> 16``) and
+    ``configured_max_batch_tokens == 0``, do not impose an artificial 24K batch ceiling so
+    high-capacity decision models (e.g. Google decision-2) pack freely and rely on adaptive
+    422 bisection only if an endpoint actually rejects a batch.
+    """
+    cfg_q = int(configured_max_questions) if isinstance(configured_max_questions, int) and not isinstance(configured_max_questions, bool) else 0
+    cfg_bt = int(configured_max_batch_tokens) if isinstance(configured_max_batch_tokens, int) and not isinstance(configured_max_batch_tokens, bool) else 0
+    prov_q = provider_max_questions if isinstance(provider_max_questions, int) and not isinstance(provider_max_questions, bool) and provider_max_questions > 0 else None
+
+    if cfg_q > 0:
+        eff_q = cfg_q
+    elif prov_q is not None:
+        eff_q = prov_q
+    else:
+        eff_q = AUTO_DEFAULT_MAX_QUESTIONS
+
+    if cfg_bt > 0:
+        eff_bt: int | None = cfg_bt
+    elif cfg_q > AUTO_DEFAULT_MAX_QUESTIONS or (cfg_q == 0 and prov_q is not None and prov_q > AUTO_DEFAULT_MAX_QUESTIONS):
+        eff_bt = None
+    else:
+        eff_bt = AUTO_DEFAULT_MAX_BATCH_TOKENS
+
+    if learned_cap is not None:
+        learned_q, learned_bt = learned_cap
+        if isinstance(learned_q, int) and learned_q > 0:
+            eff_q = min(eff_q, learned_q)
+        if isinstance(learned_bt, int) and learned_bt > 0:
+            eff_bt = learned_bt if eff_bt is None else min(eff_bt, learned_bt)
+
+    return max(1, eff_q), eff_bt
+
+
+def pack_question_chunks(
+    state_text: str,
+    questions: Mapping[str, Any],
+    *,
+    max_questions: int,
+    max_batch_tokens: int | None,
+) -> list[dict[str, Any]]:
+    """Partition ``questions`` into ordered chunks obeying both head-count and batch-token caps."""
+    if not questions:
+        return []
+    cap_q = max(1, int(max_questions))
+    cap_bt = int(max_batch_tokens) if isinstance(max_batch_tokens, int) and max_batch_tokens > 0 else None
+    if len(questions) <= 1:
+        return [dict(questions)]
+    state_tokens = estimate_decision_tokens(state_text)
+    chunks: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    current_tokens = 0
+    for head, spec in questions.items():
+        per_q = state_tokens + _estimate_question_spec_tokens(spec)
+        if current and (
+            len(current) >= cap_q
+            or (cap_bt is not None and current_tokens + per_q > cap_bt)
+        ):
+            chunks.append(current)
+            current = {}
+            current_tokens = 0
+        current[head] = spec
+        current_tokens += per_q
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def trim_oversized_state_for_single_question(
+    state_text: str,
+    *,
+    max_state_tokens: int = SINGLE_QUESTION_SAFE_STATE_TOKENS,
+) -> str:
+    """Lightly trim oldest group/bot context entries only when a single prompt exceeds safe token bounds."""
+    if not state_text or estimate_decision_tokens(state_text) <= max_state_tokens:
+        return state_text
+    try:
+        doc = json.loads(state_text)
+    except (ValueError, TypeError):
+        return state_text
+    if not isinstance(doc, dict):
+        return state_text
+    target = doc.get("facts") if isinstance(doc.get("facts"), dict) else doc
+    changed = False
+    for list_key, min_keep in (
+        ("past_group_context", 1),
+        ("past_private_context", 1),
+        ("recent_group_messages", 1),
+        ("recent_group_bot_messages", 0),
+        ("recent_private_messages", 1),
+    ):
+        items = target.get(list_key)
+        if not isinstance(items, list) or len(items) <= min_keep:
+            continue
+        trimmed_list = list(items)
+        while len(trimmed_list) > min_keep:
+            trimmed_list.pop(0)
+            target[list_key] = trimmed_list
+            changed = True
+            candidate = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+            if estimate_decision_tokens(candidate) <= max_state_tokens:
+                return candidate
+    if changed:
+        return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+    return state_text
+
+
+def is_retryable_payload_limit_error(error: BaseException) -> bool:
+    """Return True when a decision error indicates HTTP 422 / batch-size / question-count rejection."""
+    if not isinstance(error, LayaClientError):
+        return False
+    code = str(getattr(error, "code", "") or "")
+    if code in {
+        "laya_auth_failed",
+        "laya_circuit_open",
+        "laya_inference_timeout",
+        "laya_astrbot_provider_unavailable",
+        "laya_transport_failed",
+        "laya_contract_invalid",
+        "laya_facts_invalid",
+    }:
+        return False
+    http_status = getattr(error, "http_status", None)
+    if http_status is not None:
+        return http_status in (413, 422)
+    reason = str(getattr(error, "reason", "") or "")
+    lowered = reason.lower()
+    if re.search(r"\b(?:413|422)\b", lowered):
+        return True
+    return any(
+        marker in lowered or marker in reason
+        for marker in (
+            "jev_upstream_rejected",
+            "jev_invalid_request",
+            "上游拒绝请求内容或输入长度",
+            "请求参数不符合协议",
+            "too many questions",
+            "payload too large",
+            "max_num_batched_tokens",
+            "context length",
+        )
+    )
+
+
+def _is_question_count_limit_error(error: BaseException) -> bool:
+    reason = str(getattr(error, "reason", "") or "")
+    lowered = reason.lower()
+    return any(
+        marker in lowered or marker in reason
+        for marker in ("jev_invalid_request", "请求参数不符合协议", "too many questions")
+    )
 
 
 def _breaker_failure_classification(
@@ -828,6 +1173,20 @@ def _normalize_multimodal_images(images) -> list[dict]:
             raise LayaClientError("laya_facts_invalid", "多模态决策图片必须提供有效的 image/* MIME 与 base64 数据")
         parts.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
     return parts
+
+
+def _normalize_systemone_image(images) -> str:
+    """Normalize a single static PNG/JPEG/WebP image into SystemOne's top-level data URL."""
+    parts = _normalize_multimodal_images(images)
+    if len(parts) != 1:
+        raise LayaClientError("laya_facts_invalid", "SystemOne 多模态判断每次仅支持 1 张静态图片")
+    inline = parts[0]["inline_data"]
+    mime = str(inline.get("mime_type") or "").strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime not in _SYSTEMONE_ALLOWED_IMAGE_MIMES:
+        raise LayaClientError("laya_facts_invalid", f"SystemOne 多模态判断仅支持 PNG/JPEG/WebP 静态图（当前：{mime}）")
+    return f"data:{mime};base64,{inline['data']}"
 
 
 def _redact_astrbot_error(error: object) -> str:
@@ -1377,13 +1736,18 @@ def _safe_error_text(raw: bytes, secret: str) -> str:
 
 
 class _SystemOneTransport:
-    """Official Laya SystemOne protocol: the decision document is the whole body."""
+    """Official Laya / NeoHorse-Jev SystemOne protocol: decision document with optional top-level image."""
 
     def __init__(self, model: str):
         self.model = model
 
-    def payload(self, model_state: str, questions: dict) -> dict:
-        return {"state": model_state, "questions": questions, "model": self.model}
+    def payload(self, model_state: str, questions: dict, *, images=None) -> dict:
+        doc: dict[str, Any] = {"state": model_state, "questions": questions, "model": self.model}
+        if images:
+            if not isinstance(questions, dict) or len(questions) != 1:
+                raise LayaClientError("laya_contract_invalid", "SystemOne 图片判断请求只能包含一个问题")
+            doc["image"] = _normalize_systemone_image(images)
+        return doc
 
     def document(self, raw: str) -> dict:
         return _parse_document(raw)
@@ -1662,9 +2026,11 @@ class LayaDecisionClient:
     breaker_status = staticmethod(get_laya_breaker_status)
     all_breaker_statuses = staticmethod(get_all_laya_breaker_statuses)
     reset_breakers = staticmethod(reset_laya_circuit_breakers)
+    reset_adaptive_caps = staticmethod(reset_laya_adaptive_caps)
     supports_astrbot_context = True
     supports_mutate_breaker = True
     supports_lane_isolation = True
+    supports_question_chunking = True
 
     def __init__(self, *, mode: str = "local", endpoint: str = "", api_key: str = "",
                  proxy: str = "", timeout_seconds: int = 20, local_model_path: str = "",
@@ -1672,7 +2038,9 @@ class LayaDecisionClient:
                  astrbot_context=None, astrbot_provider_id: str = "",
                  mutate_breaker: bool = True, lane: str = LANE_REALTIME_CHAT,
                  lane_isolation_enabled: bool = True,
-                 foreground_max_concurrency: int = 8):
+                 foreground_max_concurrency: int = 8,
+                 max_questions_per_request: int = 0,
+                 max_batch_tokens: int = 0):
         # Same enumeration as the settings store: MODE_MODELS is the single
         # source of truth. Do not write a literal set of allowed modes here --
         # a subset silently refuses backends the settings layer accepts.
@@ -1714,19 +2082,82 @@ class LayaDecisionClient:
         if isinstance(foreground_max_concurrency, int) and not isinstance(foreground_max_concurrency, bool):
             fg_limit = max(1, min(32, foreground_max_concurrency))
         self.foreground_max_concurrency = fg_limit
+        max_q = 0
+        if isinstance(max_questions_per_request, int) and not isinstance(max_questions_per_request, bool):
+            max_q = max(0, min(256, max_questions_per_request))
+        self.max_questions_per_request = max_q
+        max_bt = 0
+        if isinstance(max_batch_tokens, int) and not isinstance(max_batch_tokens, bool):
+            max_bt = max(0, min(1_000_000, max_batch_tokens))
+        self.max_batch_tokens = max_bt
         self.last_trace = {}
+
+    @property
+    def multimodal_image_capabilities(self) -> dict[str, Any]:
+        """Return structured image-decision capabilities for the active backend."""
+        disabled = {
+            "supported": False,
+            "kind": "none",
+            "max_images": 0,
+            "single_question": False,
+            "is_small_jev": False,
+            "model": self.model,
+        }
+        cap_key = self._adaptive_cap_key()
+        if is_multimodal_image_unsupported(cap_key):
+            return disabled
+        if self.mode == "gemini_decision":
+            return {
+                "supported": True,
+                "kind": "gemini_decision",
+                "max_images": 4,
+                "single_question": False,
+                "is_small_jev": False,
+                "model": self.model,
+            }
+        if self.mode == "remote" and not getattr(self, "_cloudflare_request", False):
+            model_tail = str(self.model or "").rsplit("/", 1)[-1].casefold()
+            return {
+                "supported": True,
+                "kind": "system_one",
+                "max_images": 1,
+                "single_question": True,
+                "is_small_jev": "4b" in model_tail or "jev" in model_tail or model_tail in {"multilingual", ""},
+                "model": self.model,
+            }
+        if self.mode == "astrbot":
+            provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
+            if provider is None:
+                return disabled
+            cfg = getattr(provider, "provider_config", None)
+            cfg = cfg if isinstance(cfg, Mapping) else {}
+            model = str(cfg.get("model") or getattr(provider, "model", "") or getattr(provider, "model_name", "") or "").strip()
+            model_tail = model.rsplit("/", 1)[-1].casefold()
+            native_image_flag = bool(
+                getattr(provider, "supports_image_decisions", False)
+                or getattr(provider, "supports_multimodal", False)
+                or getattr(provider, "supports_images", False)
+            )
+            is_sysone = is_system_one_decision_provider(provider)
+            if native_image_flag or is_sysone:
+                raw_max = getattr(provider, "max_images_per_request", None)
+                max_images = int(raw_max) if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0 else (1 if is_sysone else 4)
+                single_q = bool(getattr(provider, "single_question_for_image", is_sysone))
+                is_frontier = "decision-2" in model_tail or "decision-1" in model_tail or "luna" in model_tail or "gemini" in model_tail
+                return {
+                    "supported": True,
+                    "kind": "astrbot_system_one" if is_sysone else "astrbot_native",
+                    "max_images": max_images,
+                    "single_question": single_q,
+                    "is_small_jev": not is_frontier,
+                    "model": model,
+                }
+        return disabled
 
     @property
     def supports_multimodal_images(self) -> bool:
         """Whether the configured transport natively evaluates inline base64 images."""
-        if self.mode == "gemini_decision":
-            return True
-        if self.mode == "astrbot":
-            provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
-            if provider is not None:
-                return bool(getattr(provider, "supports_multimodal", False)
-                            or getattr(provider, "supports_images", False))
-        return False
+        return bool(self.multimodal_image_capabilities.get("supported"))
 
     async def _astrbot_ask(self, model_state: str, questions: dict, *,
                            timeout_seconds: float | None = None, images=None,
@@ -1815,11 +2246,99 @@ class LayaDecisionClient:
         effective_timeout = self._effective_timeout(timeout_seconds)
         target_pid = self.astrbot_provider_id or None
         image_parts = _normalize_multimodal_images(images)
+        resolved_provider = resolve_astrbot_decision_provider(self.astrbot_context, target_pid)
+        if image_parts:
+            cap_key = self._adaptive_cap_key()
+            if is_multimodal_image_unsupported(cap_key):
+                raise LayaClientError("laya_multimodal_unsupported", "当前判断端点不支持图片输入，已缓存跳过")
+            ask_accepts_images = False
+            try:
+                sig = inspect.signature(ask)
+                ask_accepts_images = "images" in sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                ask_accepts_images = False
+            provider_native_images = bool(
+                resolved_provider is not None
+                and (
+                    getattr(resolved_provider, "supports_image_decisions", False)
+                    or getattr(resolved_provider, "supports_multimodal", False)
+                    or getattr(resolved_provider, "supports_images", False)
+                )
+            )
+            if ask_accepts_images and provider_native_images:
+                data_uris = [
+                    f"data:{part['inline_data']['mime_type']};base64,{part['inline_data']['data']}"
+                    for part in image_parts
+                ]
+                try:
+                    raw_answers = await asyncio.wait_for(
+                        ask(typed_questions, model_state, provider_id=target_pid, images=data_uris),
+                        timeout=effective_timeout,
+                    )
+                except asyncio.TimeoutError as error:
+                    raise LayaClientError(
+                        "laya_inference_timeout",
+                        "AstrBot 判断提供商调用超时，本轮继续普通回复流程",
+                    ) from error
+                except Exception as error:
+                    if _is_image_unsupported_error(error, question_count=len(questions)):
+                        mark_multimodal_image_unsupported(cap_key)
+                        raise LayaClientError(
+                            "laya_multimodal_unsupported",
+                            f"AstrBot 判断端点不支持图片输入，已降级：{_redact_astrbot_error(error)}",
+                        ) from error
+                    raise LayaClientError(
+                        "laya_astrbot_provider_error",
+                        f"AstrBot 判断提供商调用失败：{_redact_astrbot_error(error)}",
+                    ) from error
+                if not isinstance(raw_answers, dict) and not hasattr(raw_answers, "items"):
+                    raise LayaClientError("laya_response_invalid", "AstrBot 判断提供商返回结果不是映射对象")
+                clear_multimodal_image_unsupported(cap_key)
+                answers: dict[str, dict] = {}
+                for head, ans in raw_answers.items():
+                    head_key = str(head)
+                    qtype = question_types.get(head_key, "choice")
+                    if qtype == "noul":
+                        answers[head_key] = _validate_noul_answer(ans, head=head_key)
+                    elif qtype == "score":
+                        answers[head_key] = _validate_score_answer_float32_safe(ans, head=head_key)
+                    else:
+                        spec = questions.get(head_key) if isinstance(questions.get(head_key), dict) else {}
+                        allowed = set(spec["criteria"].keys()) if isinstance(spec.get("criteria"), dict) else None
+                        answers[head_key] = _validate_choice_answer_float32_safe(
+                            ans, head=head_key, allowed_choices=allowed,
+                        )
+                return {"answers": answers}
+            if resolved_provider is not None and is_system_one_decision_provider(resolved_provider):
+                image_data_uri = _normalize_systemone_image(images)
+                if isinstance(self.last_trace.get("request"), dict):
+                    self.last_trace["request"]["compat_fallback"] = "system_one_multimodal_image"
+                try:
+                    result = await ask_system_one_tolerant(
+                        resolved_provider,
+                        questions,
+                        model_state,
+                        image=image_data_uri,
+                        timeout_seconds=effective_timeout,
+                        allow_partial=allow_partial,
+                    )
+                    clear_multimodal_image_unsupported(cap_key)
+                    return result
+                except LayaClientError as error:
+                    if _is_image_unsupported_error(error, question_count=len(questions)):
+                        mark_multimodal_image_unsupported(cap_key)
+                        raise LayaClientError(
+                            "laya_multimodal_unsupported",
+                            f"AstrBot System-One 端点不支持图片输入，已降级：{error.reason}",
+                            http_status=error.http_status,
+                        ) from error
+                    raise
         state_payload: object = (
             [{"text": model_state}, *image_parts] if image_parts else model_state
         )
         can_use_tolerant = not image_parts and all(qtype == "choice" for qtype in question_types.values())
-        resolved_provider = resolve_astrbot_decision_provider(self.astrbot_context, target_pid)
         if (
             can_use_tolerant
             and resolved_provider is not None
@@ -1960,6 +2479,31 @@ class LayaDecisionClient:
         resolved_lane = normalize_laya_lane(lane) or self.lane
         return _get_endpoint_breaker(self._lane_key(resolved_lane))
 
+    def _adaptive_cap_key(self) -> tuple[str, str, str, str]:
+        if self.mode == "astrbot":
+            provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
+            cfg = getattr(provider, "provider_config", None)
+            cfg = cfg if isinstance(cfg, Mapping) else {}
+            model = str(cfg.get("model") or getattr(provider, "model", "") or self.model or "").strip()
+            target = self.astrbot_provider_id or "default"
+            scope = f"prov:{id(provider)}" if provider is not None else "prov:none"
+            return (self.mode, target, model, scope)
+        origin = _safe_api_origin(self.endpoint) or str(self.endpoint or "").strip()
+        active_urlopen = urlopen
+        scope = "" if active_urlopen is _DEFAULT_URLOPEN else f"stub:{id(active_urlopen)}"
+        return (self.mode, origin, self.model, scope)
+
+    def _provider_advertised_max_questions(self) -> int | None:
+        if self.mode != "astrbot":
+            return None
+        provider = resolve_astrbot_decision_provider(self.astrbot_context, self.astrbot_provider_id or None)
+        if provider is None:
+            return None
+        cfg = getattr(provider, "provider_config", None)
+        cfg = cfg if isinstance(cfg, Mapping) else {}
+        cap = getattr(provider, "max_questions", None) or cfg.get("max_questions")
+        return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0 else None
+
     def _lane_semaphore(self, lane: str) -> asyncio.Semaphore | None:
         if self.mode == "local" or not self.lane_isolation_enabled:
             return None
@@ -1982,10 +2526,12 @@ class LayaDecisionClient:
         allow_partial: bool = False,
         lane: str | None = None,
     ) -> tuple[dict, dict | None]:
-        """Unified dispatch across all 6 modes with off-loop CUDA check, lane isolation, and circuit breaker."""
+        """Unified dispatch across all 6 modes with adaptive parallel chunking, 422 bisection, lane isolation, and circuit breaker."""
         resolved_lane = normalize_laya_lane(lane) or self.lane
         effective_timeout = self._effective_timeout(timeout_seconds, lane=resolved_lane)
         rendered_state = model_state if raw_state else render_model_state(model_state)
+        if self.mode != "local":
+            rendered_state = trim_oversized_state_for_single_question(rendered_state)
         trace_state = (
             rendered_state[:trace_state_limit]
             if trace_state_limit is not None
@@ -2059,33 +2605,51 @@ class LayaDecisionClient:
                         f"Laya 熔断冷却中（剩余 {remaining:.1f}s），本轮快速放行",
                     )
 
-        async def _dispatch_remote(call_timeout: float) -> dict:
+        cap_key = self._adaptive_cap_key()
+        eff_max_q, eff_max_bt = resolve_chunking_limits(
+            configured_max_questions=self.max_questions_per_request,
+            configured_max_batch_tokens=self.max_batch_tokens,
+            provider_max_questions=self._provider_advertised_max_questions(),
+            learned_cap=get_laya_adaptive_cap(cap_key),
+        )
+        planned_chunks = pack_question_chunks(
+            rendered_state,
+            questions,
+            max_questions=eff_max_q,
+            max_batch_tokens=eff_max_bt,
+        )
+        chunk_stats = {
+            "chunks_planned": len(planned_chunks),
+            "chunks_executed": 0,
+            "bisected": False,
+            "effective_max_questions": eff_max_q,
+            "effective_batch_tokens": eff_max_bt,
+        }
+        lane_sem = self._lane_semaphore(resolved_lane)
+        deadline = monotonic() + effective_timeout
+
+        async def _dispatch_single_chunk(chunk_questions: dict, call_timeout: float) -> tuple[dict, str, str | None]:
             if self.mode == "astrbot" or (self.astrbot_context is not None and self.transport is None):
                 self.last_trace["request"]["sent"] = True
                 self.last_trace["request"]["astrbot_provider_id"] = self.astrbot_provider_id or None
                 result = await self._astrbot_ask(
                     rendered_state,
-                    questions,
+                    chunk_questions,
                     timeout_seconds=call_timeout,
                     images=images,
                     allow_partial=allow_partial,
                 )
-                self.last_trace["response"] = {
-                    "format": "astrbot_decision",
-                    "body": _diagnostic_response_text(result),
-                    "value": result,
-                }
-                return result
+                return result, "astrbot_decision", None
             self.last_trace["request"]["sent"] = True
             if getattr(self._post, "__func__", None) is LayaDecisionClient._post:
                 post_coro = self._post(
                     rendered_state,
-                    questions,
+                    chunk_questions,
                     timeout_seconds=call_timeout,
                     images=images,
                 )
             else:
-                post_coro = self._post(rendered_state, questions)
+                post_coro = self._post(rendered_state, chunk_questions)
             try:
                 raw_body = await asyncio.wait_for(post_coro, timeout=call_timeout)
             except asyncio.TimeoutError as error:
@@ -2093,30 +2657,96 @@ class LayaDecisionClient:
             self.last_trace["response"] = {"format": "json", "body": raw_body}
             result = self._parse_body(
                 raw_body,
-                questions=questions if parse_with_questions else None,
+                questions=chunk_questions if parse_with_questions else None,
                 allow_partial=allow_partial,
             )
-            self.last_trace["response"]["value"] = result
-            return result
+            return result, "json", raw_body
 
-        lane_sem = self._lane_semaphore(resolved_lane)
-        deadline = monotonic() + effective_timeout
+        async def _run_chunk_with_bisection(chunk_questions: dict, depth: int = 0) -> tuple[dict, str, str | None]:
+            try:
+                if lane_sem is not None:
+                    wait_budget = max(0.01, deadline - monotonic())
+                    try:
+                        await asyncio.wait_for(lane_sem.acquire(), timeout=wait_budget)
+                    except asyncio.TimeoutError as error:
+                        raise LayaClientError("laya_inference_timeout", timeout_label) from error
+                    try:
+                        remaining_timeout = deadline - monotonic()
+                        if remaining_timeout <= 0.0:
+                            raise LayaClientError("laya_inference_timeout", timeout_label)
+                        chunk_stats["chunks_executed"] += 1
+                        return await _dispatch_single_chunk(chunk_questions, remaining_timeout)
+                    finally:
+                        lane_sem.release()
+                remaining_timeout = deadline - monotonic()
+                if remaining_timeout <= 0.0:
+                    raise LayaClientError("laya_inference_timeout", timeout_label)
+                chunk_stats["chunks_executed"] += 1
+                return await _dispatch_single_chunk(chunk_questions, remaining_timeout)
+            except LayaClientError as error:
+                if (
+                    len(chunk_questions) >= 2
+                    and depth < MAX_ADAPTIVE_BISECTION_DEPTH
+                    and is_retryable_payload_limit_error(error)
+                ):
+                    items = list(chunk_questions.items())
+                    mid = len(items) // 2
+                    left = dict(items[:mid])
+                    right = dict(items[mid:])
+                    chunk_stats["bisected"] = True
+                    chunk_est = estimate_chunk_batch_tokens(rendered_state, chunk_questions)
+                    if _is_question_count_limit_error(error):
+                        record_laya_adaptive_cap(cap_key, max_questions=max(1, mid))
+                    else:
+                        record_laya_adaptive_cap(
+                            cap_key,
+                            max_questions=max(1, mid) if eff_max_bt is None else None,
+                            max_batch_tokens=max(4000, int(chunk_est * 0.70)),
+                        )
+                    logger.info(
+                        "[CompanionV2] Laya 检测到端点负载/题数受限（422），自动并行二分拆批重试 "
+                        "mode=%s orig=%d split=%d+%d depth=%d",
+                        self.mode,
+                        len(chunk_questions),
+                        len(left),
+                        len(right),
+                        depth + 1,
+                    )
+                    return await _merge_chunks([left, right], depth + 1)
+                raise
+
+        async def _merge_chunks(chunks, depth):
+            # gather propagates the first failure without cancelling siblings.
+            # Drain them before returning the lane to a caller or a retry.
+            tasks = [asyncio.create_task(_run_chunk_with_bisection(chunk, depth)) for chunk in chunks]
+            try:
+                parts = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            merged = {}
+            for chunk, (part, _, _) in zip(chunks, parts):
+                answers = part.get("answers") if isinstance(part, dict) else None
+                if not isinstance(answers, dict):
+                    raise LayaClientError("laya_response_invalid", "Laya 分批响应缺少 answers 对象")
+                # Only accept answers for questions sent to this specific batch.
+                merged.update((key, answers[key]) for key in chunk if key in answers)
+            return {"answers": merged}, "chunked_merged", None
+
         try:
-            if lane_sem is not None:
-                wait_budget = max(0.01, deadline - monotonic())
-                try:
-                    await asyncio.wait_for(lane_sem.acquire(), timeout=wait_budget)
-                except asyncio.TimeoutError as error:
-                    raise LayaClientError("laya_inference_timeout", timeout_label) from error
-                try:
-                    remaining_timeout = deadline - monotonic()
-                    if remaining_timeout <= 0.0:
-                        raise LayaClientError("laya_inference_timeout", timeout_label)
-                    raw_result = await _dispatch_remote(remaining_timeout)
-                finally:
-                    lane_sem.release()
+            if len(planned_chunks) == 1:
+                raw_result, resp_fmt, raw_body = await _run_chunk_with_bisection(planned_chunks[0])
             else:
-                raw_result = await _dispatch_remote(effective_timeout)
+                raw_result, resp_fmt, raw_body = await _merge_chunks(planned_chunks, 0)
+            self.last_trace["response"] = {
+                "format": resp_fmt,
+                "body": raw_body if resp_fmt == "json" else _diagnostic_response_text(raw_result),
+                "value": raw_result,
+            }
+            if len(planned_chunks) > 1 or chunk_stats["bisected"]:
+                self.last_trace["processing"]["chunking"] = chunk_stats
         except asyncio.CancelledError:
             if breaker is not None and mutate_breaker and is_probe:
                 with _BREAKER_LOCK:
@@ -2185,6 +2815,11 @@ class LayaDecisionClient:
         if facts.get("scope_kind") != "group" and decision.action == "interject":
             decision = replace(decision, action="reply")
             transformations.append({"name": "private_interject_to_reply", "from": "interject", "to": "reply"})
+        prior_chunking = (
+            self.last_trace.get("processing", {}).get("chunking")
+            if isinstance(self.last_trace.get("processing"), dict)
+            else None
+        )
         self.last_trace["processing"] = {
             "stages": [
                 {"name": "inference", "status": "ok"},
@@ -2196,6 +2831,8 @@ class LayaDecisionClient:
             "action_confidence": decision.action_confidence,
             "transformations": transformations,
         }
+        if prior_chunking is not None:
+            self.last_trace["processing"]["chunking"] = prior_chunking
         if local_runtime is not None:
             self.last_trace["processing"]["local_runtime"] = local_runtime
         logger.debug("[CompanionV2][开发者追踪] Laya 合同转换 result=%s",
@@ -2673,6 +3310,11 @@ class LayaDecisionClient:
             raise LayaClientError("laya_response_invalid", "Laya 响应没有任何有效问题答案")
         if self.mode == "local":
             _LOCAL_READY.add(_source_key(self.local_model_path))
+        prior_chunking = (
+            self.last_trace.get("processing", {}).get("chunking")
+            if isinstance(self.last_trace.get("processing"), dict)
+            else None
+        )
         self.last_trace["processing"] = {
             "stages": [
                 {"name": "inference", "status": "ok"},
@@ -2680,6 +3322,8 @@ class LayaDecisionClient:
             ],
             "answers": {k: v.get("choice", v.get("score", v.get("value"))) for k, v in validated.items()},
         }
+        if prior_chunking is not None:
+            self.last_trace["processing"]["chunking"] = prior_chunking
         if partial_errors:
             self.last_trace["processing"]["partial_errors"] = partial_errors
         if local_runtime is not None:
@@ -2806,7 +3450,7 @@ class LayaDecisionClient:
             # Cloudflare Workers AI wraps the model payload under ``input``.
             payload = {"model": self.model,
                        "input": {"state": model_state, "questions": questions}}
-        elif isinstance(self.transport, _GeminiDecisionTransport):
+        elif isinstance(self.transport, (_GeminiDecisionTransport, _SystemOneTransport)):
             payload = self.transport.payload(model_state, questions, images=images)
         elif self.transport is not None:
             payload = self.transport.payload(model_state, questions)
@@ -2825,9 +3469,25 @@ class LayaDecisionClient:
             and urlopen is _DEFAULT_URLOPEN
             and (not self.proxy or build_opener is _DEFAULT_BUILD_OPENER)
         )
-        if use_httpx:
-            return await self._post_httpx(body, headers, float(effective_timeout))
-        return await self._post_urllib(body, headers, float(effective_timeout))
+        try:
+            if use_httpx:
+                raw_body = await self._post_httpx(body, headers, float(effective_timeout))
+            else:
+                raw_body = await self._post_urllib(body, headers, float(effective_timeout))
+            if images:
+                clear_multimodal_image_unsupported(self._adaptive_cap_key())
+            return raw_body
+        except LayaClientError as error:
+            if images and isinstance(self.transport, _SystemOneTransport) and _is_image_unsupported_error(
+                error, question_count=len(questions),
+            ):
+                mark_multimodal_image_unsupported(self._adaptive_cap_key())
+                raise LayaClientError(
+                    "laya_multimodal_unsupported",
+                    f"SystemOne 端点不支持图片输入，已缓存降级：{error.reason}",
+                    http_status=error.http_status,
+                ) from error
+            raise
 
 
 def _diagnostic_response_text(value):
