@@ -2690,7 +2690,7 @@ window.CompanionModelsPage = (() => {
                 <div class="model-laya-range-scale" aria-hidden="true"><span>0 更稳定</span>
                   <span class="is-rec">0.6–0.9 推荐</span><span>2 更发散</span></div>
               </div>
-              <span class="model-unit"><input type="number" step="0.05" min="0" max="2"
+              <span class="model-unit"><input type="number" step="any" min="0" max="2"
                 data-global-default-field="conversation_temperature" aria-label="对话温度数值"
                 value="${esc(value)}" placeholder="0.75"
                 ${locked || temperatureDraft(value) === null ? "disabled" : ""}></span>
@@ -2762,7 +2762,7 @@ window.CompanionModelsPage = (() => {
             ${capBadge}
           </label>
           <div class="model-reasoning-cap-input">
-            <span class="model-unit"><input id="bgThinkingMaxOutputTokens" type="number" min="0" max="${THINKING_OUTPUT_CAP_MAX}" step="256" inputmode="numeric"
+            <span class="model-unit"><input id="bgThinkingMaxOutputTokens" type="number" min="0" max="${THINKING_OUTPUT_CAP_MAX}" step="1" inputmode="numeric"
               data-global-default-field="background_thinking_max_output_tokens"
               data-config-field="model.background_thinking_max_output_tokens"
               aria-label="后台思考模型输出上限覆盖"
@@ -4451,12 +4451,14 @@ window.CompanionModelsPage = (() => {
     turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
     lane_isolation_enabled: data.lane_isolation_enabled !== false,
     foreground_max_concurrency: Math.max(1, Math.min(32, Number.isFinite(Number(data.foreground_max_concurrency)) ? Math.round(Number(data.foreground_max_concurrency)) : 8)),
+    max_questions_per_request: Math.max(0, Math.min(256, Number.isFinite(Number(data.max_questions_per_request)) ? Math.round(Number(data.max_questions_per_request)) : 0)),
+    max_batch_tokens: Math.max(0, Math.min(1000000, Number.isFinite(Number(data.max_batch_tokens)) ? Math.round(Number(data.max_batch_tokens)) : 0)),
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
     if (!l.data || !l.draft) return changes;
     const saved = layaDraftFrom(l.data);
-    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency"].forEach(key => {
+    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled", "lane_isolation_enabled", "foreground_max_concurrency", "max_questions_per_request", "max_batch_tokens"].forEach(key => {
       if (l.draft[key] !== saved[key]) changes[key] = l.draft[key]; });
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== saved.decision_fields[key]))
       changes.decision_fields = l.draft.decision_fields;
@@ -5056,7 +5058,7 @@ window.CompanionModelsPage = (() => {
           <header class="model-laya-section-head">
             <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理与连续接话门槛</span></div>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number", "", "", {min: 1, max: 300, step: 0.5, inputmode: "decimal"})}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}${layaField(l, "lane_isolation_enabled", "前后台车道硬隔离", "默认开启（推荐）。将前台实时聊天与后台批量任务隔离开来，后台重活绝不阻塞前台秒回", "bool")}${layaField(l, "foreground_max_concurrency", "前台并行决策槽位上限", "前台实时聊天车道允许同时发起的决策并发数（1–32，默认 8）", "number", "", "", {min: 1, max: 32, step: 1, inputmode: "numeric"})}${layaField(l, "max_questions_per_request", "单次判断问题数上限", "0 = 自动适配（默认 16 并随上下文并行拆批）；若使用高容量判断模型（如 Google decision-2 或自建 Jev）可设为 32–256，超限时自动并行拆批不丢问题", "number", "", "", {min: 0, max: 256, step: 1, inputmode: "numeric"})}${layaField(l, "max_batch_tokens", "单次判断批量总 Token 预算", "0 = 自动（默认：问题上限 ≤ 16 或自动时按 24000 预留安全余量防 Jev 422；问题上限 > 16 时不人为截断）；可按端点实际容量自定义 0–1000000", "number", "", "", {min: 0, max: 1000000, step: 1, inputmode: "numeric"})}</div>
         </section>
         <section class="model-laya-section model-laya-decisions${enabledNow ? "" : " is-muted"}" aria-label="决策分类配置">
           <header class="model-laya-section-head">
@@ -5120,6 +5122,10 @@ window.CompanionModelsPage = (() => {
       ? Math.max(0, Math.min(100, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
       : key === "foreground_max_concurrency"
         ? Math.max(1, Math.min(32, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 8))
+      : key === "max_questions_per_request"
+        ? Math.max(0, Math.min(256, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
+      : key === "max_batch_tokens"
+        ? Math.max(0, Math.min(1000000, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
         : value;
     if (key === "followup_confidence_threshold") {
       const clamped = l.draft[key];
@@ -5240,6 +5246,7 @@ window.CompanionModelsPage = (() => {
     }
     value.comfyui = value.comfyui && typeof value.comfyui === "object" ? value.comfyui : {};
     value.sd_webui = value.sd_webui && typeof value.sd_webui === "object" ? value.sd_webui : {};
+    value.content_policy_fallback = value.content_policy_fallback === true;
     if (!value.operation_routes || typeof value.operation_routes !== "object") value.operation_routes = imageDefaultRoutes(value);
     for (const operation of ["generate", "edit"]) {
       if (!Array.isArray(value.operation_routes[operation])) value.operation_routes[operation] = imageDefaultRoutes(value)[operation];
@@ -5717,6 +5724,7 @@ window.CompanionModelsPage = (() => {
       <div class="model-img-main"><div class="model-img-sectionhead"><div><b>当前功能的模型顺序</b><span>数字越小越先尝试 · 使用上下移按钮调整优先级</span></div><span class="model-tag">${routes.length} 个模型</span></div>
         <div class="model-img-routes">${routes.map((route, index) => imageRouteCard(i, route, index, config)).join("") || '<div class="model-img-empty">此功能尚未配置模型。添加在线图片模型或本地后端后，调用会按此列表顺序尝试。</div>'}</div>
         <div class="model-img-addbar"><label><span>添加已配置模型</span><select data-img-route-choice aria-label="选择要加入当前功能的模型"${locked || !choices.length ? " disabled" : ""}><option value="">选择模型或后端</option>${choices.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="button small" data-img-route-add${locked || !choices.length ? " disabled" : ""}>添加</button><button type="button" class="button small primary" data-img-model-add${locked || config.endpoints.length >= (i.config.limits?.max_endpoints || 24) ? " disabled" : ""}>新增在线模型</button></div>
+        <div class="model-img-policy-card" data-img-policy-card><label class="model-img-policy-row"><span class="model-switch"><input type="checkbox" data-img-config-field="content_policy_fallback"${config.content_policy_fallback ? " checked" : ""}${locked ? " disabled" : ""} aria-label="内容审核退回时自动切换异构备用路线"><i></i></span><span class="model-img-policy-copy"><strong>内容审核退回时自动切换异构备用路线</strong><small>开启后，当主路线触发上游内容审核误杀时，自动跳过同型号中转并尝试其他模型家族或 NAI 备用路线，默认关闭。</small></span></label></div>
         <details class="model-img-advanced" data-collapsible-id="models.image-advanced"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("models.image-advanced", false) : ""}><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>
           <label class="model-img-field model-img-inline"><span>生图提交也使用图片代理</span><input type="checkbox" data-img-config-field="network.proxy_api_requests"${config.network?.proxy_api_requests ? " checked" : ""}${locked ? " disabled" : ""}></label>
           ${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
@@ -7942,6 +7950,7 @@ window.CompanionModelsPage = (() => {
       comfyui:'ComfyUI', sd_webui:'SD WebUI', network:'下载网络', download_proxy:'下载代理',
       clear_download_proxy:'清除已保存代理', use_environment_proxy:'使用系统代理',
       proxy_api_requests:'生图提交也使用图片代理',
+      content_policy_fallback:'内容审核退回时自动切换异构备用路线',
       parameters:'生图参数', operation_routes:'调用顺序', generate:'文生图', edit:'改图',
       mask_edit:'蒙版局部改图', workflows:'工作流', legacy_options:'兼容参数'};
     const compare = (base, draft, prefix) => {
@@ -8022,7 +8031,8 @@ window.CompanionModelsPage = (() => {
       const labels = {enabled:'启用决策', mode:'运行方式', endpoint:'服务地址', local_model_path:'本地模型路径',
         remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时',
         followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由',
-        lane_isolation_enabled:'前后台车道硬隔离', foreground_max_concurrency:'前台并行决策槽位上限'};
+        lane_isolation_enabled:'前后台车道硬隔离', foreground_max_concurrency:'前台并行决策槽位上限',
+        max_questions_per_request:'单次判断问题数上限', max_batch_tokens:'单次判断批量总 Token 预算'};
       for (const name of Object.keys(layaChanges(s.laya))) {
         if (name === 'decision_fields') changed.push(...LAYA_DECISION_FIELDS.filter(([key]) =>
           s.laya.draft.decision_fields[key] !== (s.laya.data.decision_fields?.[key] !== false)).map(([, label]) => `Laya · ${label}`));
@@ -8231,6 +8241,25 @@ window.CompanionModelsPage = (() => {
         next: "manage", tab: "models", modelsTab: "image",
         root: "#modelWorkspace",
         selector: '[data-img-config-field="network.proxy_api_requests"], [data-collapsible-id="models.image-advanced"]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 生图模型",
+      section: "image_routing",
+      sectionTitle: "生图容灾与审核回退",
+      field: "content_policy_fallback",
+      label: "内容审核退回时自动切换异构备用路线",
+      help: "开启后，当主路线触发上游内容审核误杀时，自动跳过同型号中转并尝试其他模型家族或 NAI 备用路线，默认关闭。",
+      aliases: [
+        "内容审核退回", "内容审核退回时自动切换异构备用路线", "审核误杀回退",
+        "内容审核自动切换", "异构备用路线", "生图审核回退", "安全审核切换备用",
+        "content_policy_fallback", "native_v2.output.content_policy_fallback",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "image",
+        root: "#modelWorkspace",
+        selector: '[data-img-config-field="content_policy_fallback"], [data-img-policy-card]',
       },
     },
     {
