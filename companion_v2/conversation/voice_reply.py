@@ -9,7 +9,7 @@ import math
 import re
 import unicodedata
 
-from companion_v2.conversation.segment_control import control_token_ranges, controlled_parts
+from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER, control_token_ranges, controlled_parts
 from companion_v2.conversation.text_processing import _REPLY_TARGET_TAG_RE, markdown_code_runs, mask_markdown_code
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest, stamp
@@ -398,9 +398,11 @@ class VoiceReplyPolicy:
     provider_id: str = ""
     fallback_provider_ids: str = ""
     zh_provider_id: str = ""
+    zh_fallback_provider_ids: str = ""
     ja_provider_id: str = ""
     ja_fallback_provider_ids: str = ""
     en_provider_id: str = ""
+    en_fallback_provider_ids: str = ""
     private_zh_provider_id: str = ""
     private_ja_provider_id: str = ""
     private_en_provider_id: str = ""
@@ -461,9 +463,10 @@ class VoiceReplyPolicy:
         for value, limit in ((self.trigger_keywords, 2000), (self.primary_mention_keywords, 2000),
                              (self.primary_mention_prompt, 2000), (self.provider_id, 512),
                              (self.fallback_provider_ids, 512),
-                             (self.zh_provider_id, 512), (self.ja_provider_id, 512),
-                             (self.ja_fallback_provider_ids, 512),
-                             (self.en_provider_id, 512), (self.private_zh_provider_id, 512),
+                             (self.zh_provider_id, 512), (self.zh_fallback_provider_ids, 512),
+                             (self.ja_provider_id, 512), (self.ja_fallback_provider_ids, 512),
+                             (self.en_provider_id, 512), (self.en_fallback_provider_ids, 512),
+                             (self.private_zh_provider_id, 512),
                              (self.private_ja_provider_id, 512), (self.private_en_provider_id, 512),
                              (self.group_zh_provider_id, 512), (self.group_ja_provider_id, 512),
                              (self.group_en_provider_id, 512), (self.extra_prompt, 2000),
@@ -688,8 +691,9 @@ class VoiceReplyPolicy:
         if not parts:
             lang_primary = getattr(self, resolved_lang + "_provider_id") or self.provider_id
             parts.extend(parse_tts_provider_chain(lang_primary))
-        if resolved_lang == "ja" and self.ja_fallback_provider_ids:
-            parts.extend(parse_tts_provider_chain(self.ja_fallback_provider_ids))
+        lang_fallback = getattr(self, f"{resolved_lang}_fallback_provider_ids", "")
+        if lang_fallback:
+            parts.extend(parse_tts_provider_chain(lang_fallback))
         if self.fallback_provider_ids:
             parts.extend(parse_tts_provider_chain(self.fallback_provider_ids))
         return parse_tts_provider_chain(parts)
@@ -1356,6 +1360,152 @@ def _restatement(speech, following, remaining):
             or _wrapped_restatement_length(speech, lead_clause))
 
 
+_TRANSLATION_LABEL_PREFIXES = (
+    "中文翻译:", "中文翻译：", "翻译:", "翻译：", "译文:", "译文：",
+    "中文:", "中文：", "释义:", "释义：", "translation:", "translation：",
+    "zh:", "zh：",
+)
+
+
+def _is_partial_translation_label(text):
+    compact = re.sub(r"\s+", "", text).casefold()
+    return bool(compact) and any(prefix.startswith(compact) for prefix in _TRANSLATION_LABEL_PREFIXES)
+
+
+def _is_partial_control_token(text):
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    # Strip trailing punctuation before a split marker prefix (e.g. "！\n<").
+    cursor = 0
+    while cursor < len(stripped) and (
+        stripped[cursor].isspace()
+        or stripped[cursor] in _SENTENCE_END
+        or stripped[cursor] in _CLAUSE_MARK
+    ):
+        cursor += 1
+    tail = stripped[cursor:]
+    if not tail:
+        return False
+    return LLM_SEGMENT_MARKER.casefold().startswith(tail.casefold())
+
+
+class VoiceRestatementFilter:
+    """Suppress an immediate post-tag copy of visible wrapper speech while streaming.
+
+    Mirrors batch ``_restatement()`` whenever a voice wrapper's own text has
+    already been emitted to visible output. Distinct continuation prose fails
+    fast on the first mismatching meaningful character so normal streaming
+    incurs no buffering delay.
+    """
+
+    def __init__(self, speech=""):
+        self._speech = speech if isinstance(speech, str) else ""
+        self._target = "".join(_statement_words(_wording(self._speech)[0]))
+        self._max_hold = len(self._speech) * 2 + 32
+        self._pending = ""
+        self._done = not bool(self._target)
+
+    @property
+    def done(self):
+        return self._done
+
+    def _resolve(self):
+        self._done = True
+        pending = self._pending
+        self._pending = ""
+        if not pending:
+            return ""
+        first_run = next(markdown_code_runs(pending), (False, ""))
+        lead_prose = first_run[1] if not first_run[0] else ""
+        cut = _restatement(self._speech, lead_prose, pending) if lead_prose else 0
+        return pending[cut:]
+
+    def _pass_through(self):
+        self._done = True
+        pending = self._pending
+        self._pending = ""
+        return pending
+
+    def feed(self, text, *, final=False):
+        if self._done:
+            return text
+        if text:
+            self._pending += text
+        if not self._pending:
+            if final:
+                self._done = True
+            return ""
+        if final or len(self._pending) >= self._max_hold or control_token_ranges(self._pending):
+            return self._resolve()
+
+        candidate = self._pending.lstrip()
+        if not candidate:
+            return ""
+
+        if candidate[0] in _WRAPPER_CLOSE:
+            if _matching_wrapper_end(candidate, 0) > 0:
+                return self._resolve()
+            inner = candidate[1:].lstrip()
+            if not inner:
+                return ""
+            label_match = _TRANSLATION_LABEL_RE.match(inner)
+            if label_match:
+                inner = inner[label_match.end():]
+            elif _is_partial_translation_label(inner):
+                return ""
+            seen = "".join(_statement_words(_wording(inner)[0]))
+            if not seen:
+                return ""
+            if not (self._target.startswith(seen) or seen.startswith(self._target)):
+                return self._pass_through()
+            if len(seen) > len(self._target):
+                return self._pass_through()
+            return ""
+
+        label_match = _TRANSLATION_LABEL_RE.match(candidate)
+        if label_match:
+            body = candidate[label_match.end():]
+        elif _is_partial_translation_label(candidate):
+            return ""
+        else:
+            body = candidate
+
+        if not body:
+            return ""
+        stripped_body = body.lstrip()
+        if not stripped_body:
+            return ""
+        # Hold briefly if chunk split an opening bracketed cue before wording starts.
+        if stripped_body[0] in "[［" and "]" not in stripped_body and "］" not in stripped_body and "\n" not in stripped_body and len(stripped_body) <= 16:
+            return ""
+
+        seen = "".join(_statement_words(_wording(body)[0]))
+        if not seen:
+            return ""
+        if not (self._target.startswith(seen) or seen.startswith(self._target)):
+            return self._pass_through()
+        if len(seen) < len(self._target):
+            return ""
+
+        after_pos = _after_copy(body, self._target)
+        after_target = body[after_pos:] if after_pos else ""
+        if not after_target:
+            return ""
+        if not _meaning_of(after_target):
+            return ""
+        if _is_partial_control_token(after_target):
+            return ""
+        # Hold short attached non-Han decoration (e.g. "mua~") until boundary or divergence.
+        if (
+            not any(ch.isspace() or ch in _SENTENCE_END for ch in after_target)
+            and not _HAN.search(after_target)
+            and len(_meaning_of(after_target)) <= _ATTACHED_TAIL
+        ):
+            return ""
+        return self._resolve()
+
+
 def _is_boundary_only(text):
     """Return True when ``text`` carries only whitespace and segment boundaries."""
     if not text or not text.strip():
@@ -1716,7 +1866,11 @@ def _separate_voice_block(text, policy, *, singsing, translate):
         lead_prose = first_run[1] if not first_run[0] else ""
         lead_tokens = control_token_ranges(lead_prose)
         lead_segment = lead_prose[:lead_tokens[0][0]] if lead_tokens else lead_prose
-        is_translated = translate and _has_chinese_translation(lead_prose, speech=speech)
+        is_translated = (
+            translate
+            and detected_speech_language(speech) != "zh"
+            and _has_chinese_translation(lead_prose, speech=speech)
+        )
         if is_translated:
             dup = (_match_preceding_and_following_translation(
                 body_before, lead_prose, prev_was_following_translation=prev_was_following_translation,
