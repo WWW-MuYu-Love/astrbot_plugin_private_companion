@@ -172,10 +172,17 @@ from .astrbot_host.private_turn_lifecycle import (
     is_soft_barge_in_aborted,
 )
 from .astrbot_host.core_reply_steering import is_steering_aborted
+from .astrbot_host.astrbot_compat import (
+    inspect_active_host_turn,
+    is_host_session_lock_held,
+    resolve_active_host_turn,
+    stop_active_host_turn,
+)
 from .astrbot_host.core_reply_followup_guard import (
     SUPERSEDED_GROUP_REASONS,
     CoreReplyFollowUpGuard,
     event_requires_media_serialization,
+    event_umo,
 )
 from .astrbot_host.event_routing import (
     COMPANION_INTAKE_PRIORITY, competing_command_handler, suppress_default_reply,
@@ -1120,28 +1127,241 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] 私聊兜底提示发送失败 event_ref=%s error_type=%s",
                            prepared.get("event_ref"), type(error).__name__)
 
-    @staticmethod
-    def _watch_core_handoff_delay(event, event_ref, *, timeout_seconds=60):
+    _CORE_HANDOFF_HARD_STALL_SECONDS = 180.0
+
+    def _host_context(self):
+        staging_ctx = getattr(getattr(self, "staging", None), "context", None)
+        if staging_ctx is not None:
+            return staging_ctx
+        own_ctx = getattr(self, "context", None)
+        if own_ctx is not None:
+            return own_ctx
+        guard = getattr(self, "_core_followup_guard", None)
+        return getattr(guard, "_host_context", None)
+
+    def _watch_core_handoff_delay(
+        self,
+        event,
+        event_ref,
+        *,
+        timeout_seconds=60,
+        hard_stall_seconds=None,
+    ):
         owner = asyncio.current_task()
         if owner is None:
             return
         admitted = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        loop = asyncio.get_running_loop()
+        check_interval = max(0.0, float(timeout_seconds))
+        stall_ceiling = (
+            max(0.0, float(hard_stall_seconds))
+            if hard_stall_seconds is not None
+            else max(self._CORE_HANDOFF_HARD_STALL_SECONDS, check_interval * 3.0)
+        )
+        stop_grace_seconds = (
+            min(5.0, max(0.05, check_interval))
+            if check_interval > 0
+            else 0.05
+        )
+        watch_started = loop.time()
+        active_handle: list[asyncio.TimerHandle | None] = [None]
+        control_tasks = self.__dict__.setdefault("_handoff_watchdog_tasks", set())
+        tracker: dict[str, Any] = {
+            "turn_key": None,
+            "last_sig": None,
+            "last_progress_mono": watch_started,
+            "progress_observed": False,
+            "logged_waiting_key": None,
+            "stop_stage": 0,
+            "stop_requested_at": None,
+            "seen_prior_turn": False,
+            "unblocked_since": None,
+        }
 
-        def expire():
+        def schedule(delay: float) -> None:
+            if owner.done() or getattr(owner, "cancelling", lambda: 0)():
+                return
+            if active_handle[0] is not None:
+                active_handle[0].cancel()
+            active_handle[0] = loop.call_later(max(0.0, delay), expire)
+
+        def fail_stalled(*, reason_detail: str = "", lock_held: bool | None = None) -> None:
             state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-            get_result = getattr(event, "get_result", None)
-            if (owner.done() or getattr(owner, "cancelling", lambda: 0)() or event.is_stopped()
-                    or getattr(event, "_has_send_oper", False) or getattr(event, "call_llm", False)
-                    or not isinstance(state, dict) or state is not admitted or state.get("_core_request_seen")
-                    or state.get("send_attempts") or (callable(get_result) and get_result() is not None)):
+            if not isinstance(state, dict) or state is not admitted:
                 return
             state["_core_handoff_timeout"] = True
-            logger.warning("[CompanionV2] 私聊交接等待超时 event_ref=%s seconds=%s code=core_pipeline_stalled",
-                           event_ref, timeout_seconds)
+            if reason_detail:
+                state["_core_handoff_timeout_detail"] = reason_detail
+            if lock_held is not None:
+                state["_core_handoff_session_lock_held"] = lock_held
+            logger.warning(
+                "[CompanionV2] 私聊交接等待超时 event_ref=%s seconds=%s code=core_pipeline_stalled "
+                "detail=%s suspected_session_lock_wait=%s",
+                event_ref,
+                timeout_seconds,
+                reason_detail or "handoff_timeout",
+                "unknown" if lock_held is None else str(bool(lock_held)).lower(),
+            )
             owner.cancel()
 
-        handle = asyncio.get_running_loop().call_later(timeout_seconds, expire)
-        owner.add_done_callback(lambda _: handle.cancel())
+        def expire() -> None:
+            active_handle[0] = None
+            state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            get_result = getattr(event, "get_result", None)
+            if (
+                owner.done()
+                or getattr(owner, "cancelling", lambda: 0)()
+                or event.is_stopped()
+                or getattr(event, "_has_send_oper", False)
+                or getattr(event, "call_llm", False)
+                or event.get_extra("_follow_up_captured")
+                or not isinstance(state, dict)
+                or state is not admitted
+                or state.get("_core_request_seen")
+                or state.get("send_attempts")
+                or (callable(get_result) and get_result() is not None)
+            ):
+                return
+
+            now = loop.time()
+            umo = event_umo(event)
+            prior_turn, prior_runner = resolve_active_host_turn(
+                umo, context=self._host_context(), exclude_event=event,
+            )
+
+            if prior_turn is None and prior_runner is None:
+                if tracker["seen_prior_turn"]:
+                    if tracker["unblocked_since"] is None:
+                        tracker["unblocked_since"] = now
+                        tracker["turn_key"] = None
+                        tracker["stop_stage"] = 0
+                        tracker["stop_requested_at"] = None
+                        schedule(check_interval if check_interval > 0 else stop_grace_seconds)
+                        return
+                    if (now - tracker["unblocked_since"]) + 1e-6 < check_interval:
+                        schedule(check_interval - (now - tracker["unblocked_since"]))
+                        return
+                lock_held = is_host_session_lock_held(umo)
+                detail = "suspected_session_lock_wait" if lock_held else "no_active_prior_turn"
+                fail_stalled(reason_detail=detail, lock_held=lock_held)
+                return
+
+            tracker["seen_prior_turn"] = True
+            tracker["unblocked_since"] = None
+            info = inspect_active_host_turn(prior_turn, prior_runner)
+            turn_key = info["turn_id"]
+            sig = info["progress_signature"]
+
+            if tracker["turn_key"] != turn_key:
+                tracker["turn_key"] = turn_key
+                tracker["last_sig"] = sig
+                tracker["last_progress_mono"] = watch_started if tracker["logged_waiting_key"] is None else now
+                tracker["progress_observed"] = False
+                tracker["stop_stage"] = 0
+                tracker["stop_requested_at"] = None
+            elif sig != tracker["last_sig"]:
+                tracker["last_sig"] = sig
+                tracker["last_progress_mono"] = now
+                tracker["progress_observed"] = True
+
+            observed_idle = max(0.0, now - tracker["last_progress_mono"])
+            explicit_idle = info["idle_seconds"]
+            elapsed = info["elapsed_seconds"]
+            if explicit_idle is not None:
+                effective_idle = (
+                    min(explicit_idle, observed_idle)
+                    if tracker["progress_observed"]
+                    else explicit_idle
+                )
+            elif elapsed is not None:
+                effective_idle = (
+                    observed_idle
+                    if tracker["progress_observed"]
+                    else max(elapsed, observed_idle)
+                )
+            else:
+                effective_idle = observed_idle
+
+            elapsed_str = f"{elapsed:.1f}s" if elapsed is not None else "unknown"
+
+            if effective_idle < stall_ceiling:
+                if tracker["logged_waiting_key"] != turn_key:
+                    tracker["logged_waiting_key"] = turn_key
+                    logger.info(
+                        "[CompanionV2] 私聊消息正在排队等待在途前置轮次完成，暂不判为交接卡死 "
+                        "event_ref=%s prior_turn_id=%s prior_elapsed=%s prior_idle_s=%.1f waited_s=%.1f",
+                        event_ref,
+                        turn_key,
+                        elapsed_str,
+                        effective_idle,
+                        now - watch_started,
+                    )
+                remaining_to_stall = max(0.01, stall_ceiling - effective_idle)
+                next_delay = (
+                    min(check_interval, remaining_to_stall)
+                    if check_interval > 0
+                    else remaining_to_stall
+                )
+                schedule(next_delay)
+                return
+
+            if tracker["stop_stage"] == 0:
+                action = stop_active_host_turn(
+                    prior_turn, prior_runner, force_cancel=False, pending_tasks=control_tasks,
+                )
+                if action is not None:
+                    tracker["stop_stage"] = 2 if action.endswith(".cancel") else 1
+                    tracker["stop_requested_at"] = now
+                    logger.warning(
+                        "[CompanionV2] 私聊前置轮次疑似硬卡死，尝试停止以解锁会话 "
+                        "event_ref=%s prior_turn_id=%s prior_elapsed=%s prior_idle_s=%.1f "
+                        "ceiling_s=%.1f action=%s",
+                        event_ref,
+                        turn_key,
+                        elapsed_str,
+                        effective_idle,
+                        stall_ceiling,
+                        action,
+                    )
+                    schedule(stop_grace_seconds)
+                    return
+                fail_stalled(reason_detail=f"prior_turn_unstoppable:{turn_key}", lock_held=True)
+                return
+
+            if tracker["stop_stage"] == 1:
+                action = stop_active_host_turn(
+                    prior_turn, prior_runner, force_cancel=True, pending_tasks=control_tasks,
+                )
+                if action is not None:
+                    tracker["stop_stage"] = 2
+                    tracker["stop_requested_at"] = now
+                    logger.warning(
+                        "[CompanionV2] 私聊卡死前置轮次优雅停止未解锁，升级强制取消 "
+                        "event_ref=%s prior_turn_id=%s prior_elapsed=%s prior_idle_s=%.1f action=%s",
+                        event_ref,
+                        turn_key,
+                        elapsed_str,
+                        effective_idle,
+                        action,
+                    )
+                    schedule(stop_grace_seconds)
+                    return
+
+            if (
+                tracker["stop_requested_at"] is not None
+                and (now - tracker["stop_requested_at"]) + 1e-6 < stop_grace_seconds
+            ):
+                schedule(stop_grace_seconds - (now - tracker["stop_requested_at"]))
+                return
+            fail_stalled(reason_detail=f"prior_turn_cancel_unreleased:{turn_key}", lock_held=True)
+
+        def cleanup(_done_task) -> None:
+            if active_handle[0] is not None:
+                active_handle[0].cancel()
+                active_handle[0] = None
+
+        schedule(check_interval)
+        owner.add_done_callback(cleanup)
 
     async def _guard_passthrough_core_reply(self, event, *, event_ref="", channel=""):
         """Protect degraded AstrBot passthrough turns when they will enter core LLM."""
@@ -1926,6 +2146,18 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.astrbot_compat import ensure_dashboard_registration
 
         ensure_dashboard_registration(self)
+        extension_api = getattr(self, "extension_api", None)
+        if extension_api is not None:
+            try:
+                extension_api.extension_bus.bind_loop(asyncio.get_running_loop())
+            except Exception:
+                pass
+            notify_ready = getattr(extension_api, "notify_cep_ready", None)
+            if callable(notify_ready):
+                try:
+                    await notify_ready()
+                except Exception:
+                    logger.warning("[CompanionV2] CEP v2 就绪通知派发失败", exc_info=True)
         self._private_debounce_manager()
         dsh_options = self.config.get("dsh_tasks", {})
         if isinstance(dsh_options, dict) and dsh_options.get("enabled") is True and self._dsh_tasks is None:
@@ -2966,7 +3198,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                     )
                     if debounce_pending is not None:
                         debounce_pending.pending.rollback_source = rollback.aborted_event
+                        debounce_pending.pending.rollback_payload = rollback
                         debounce_manager = candidate_manager
+                    else:
+                        await lifecycle.wait_soft_rollback_exit(
+                            rollback, host_context=self._host_context(),
+                        )
             if debounce_pending is None:
                 debounce_pending = candidate_manager.reserve(
                     target_key,
@@ -3450,6 +3687,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         if debounced_entries is None:
                             status = "superseded"
                     if status == "ready" and debounced_entries:
+                        rollback_payload = getattr(debounce_pending.pending, "rollback_payload", None)
+                        if rollback_payload is not None:
+                            debounce_pending.pending.rollback_payload = None
+                            await self._private_turn_lifecycle().wait_soft_rollback_exit(
+                                rollback_payload, host_context=self._host_context(),
+                            )
                         debounced_attachments = tuple(debounce_pending.pending.attachments)
                         debounce_active_for_turn = (
                             real_text_debounce_enabled
@@ -3519,6 +3762,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                                     pass
                 if status == "bypass":
                     pending_obj = debounce_pending.pending
+                    rollback_payload = getattr(pending_obj, "rollback_payload", None)
+                    if rollback_payload is not None:
+                        pending_obj.rollback_payload = None
+                        await self._private_turn_lifecycle().wait_soft_rollback_exit(
+                            rollback_payload, host_context=self._host_context(),
+                        )
                     has_carried_rollback = (
                         int(getattr(pending_obj, "rollback_count", 0) or 0) > 0
                         or len(pending_obj.entries) > 1
@@ -5026,6 +5275,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         # declared. Installed last so it sees a round before the dispatch observer.
         install_core_reply_tool_guard(event, run_context)
         observe_core_agent_begin(event, run_context)
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        if isinstance(state, dict):
+            state["_core_agent_began"] = True
         followup_guard = getattr(self, "_core_followup_guard", None)
         if followup_guard is not None:
             followup_guard.mark_agent_begin(event)
@@ -5183,7 +5435,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     # outbound history sanitization and opt-in completed-turn compaction run as a
     # read-only wire projection on the active runner so AstrBot 4.30 emits zero
     # context.rebased(origin="plugin").
-    @filter.on_llm_request(priority=-1000000)
+    @filter.on_llm_request(priority=-1000001)
     async def repair_companion_core_request_history(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
@@ -5198,6 +5450,38 @@ class PrivateCompanionV2StagingPlugin(Star):
         )
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
         canonicalize_request_tools(req)
+        # Only expose trailing <pc_meta> boundary:"push"|"harassment" on private
+        # turns when anti-harassment is actually enabled AND the speaker is not
+        # an exempt admin / AuthorizationTier.CORE owner.
+        core_state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared_req = core_state.get("prepared") if isinstance(core_state, dict) else None
+        if isinstance(prepared_req, dict) and prepared_req.get("channel") == "private":
+            raw_sys = getattr(req, "system_prompt", None)
+            if isinstance(raw_sys, str) and "boundary" in raw_sys:
+                runtime_ref = getattr(getattr(self, "staging", None), "runtime", None)
+                allow_boundary = False
+                if runtime_ref is not None:
+                    try:
+                        from companion_v2.relationships import harassment as _harassment_cfg
+                        h_cfg = _harassment_cfg.read_settings(runtime_ref)
+                        if bool(h_cfg.get("enabled") and h_cfg.get("model_tag_enabled", True)):
+                            exempt = False
+                            if h_cfg.get("exempt_admins", True):
+                                is_admin_fn = getattr(event, "is_admin", None)
+                                if callable(is_admin_fn) and is_admin_fn():
+                                    exempt = True
+                                else:
+                                    sender_fn = getattr(event, "get_sender_id", None)
+                                    sender_id = str(sender_fn() if callable(sender_fn) else "")
+                                    if sender_id:
+                                        from .astrbot_host.harassment import HarassmentGuard
+                                        exempt = HarassmentGuard._is_core_tier_user(runtime_ref, sender_id)
+                            allow_boundary = not exempt
+                    except Exception:
+                        allow_boundary = False
+                if not allow_boundary:
+                    from companion_v2.conversation.trailing_meta import strip_boundary_from_trailing_meta_rule
+                    req.system_prompt = strip_boundary_from_trailing_meta_rule(raw_sys)
 
     # 外部视频插件晚于感知注入，当前视频和跨轮视频也在这里补上。优先本轮视频，
     # 避免上一条群视频的缓存占用请求，使本轮视频只剩路径占位符。最后就地改写感知
@@ -5225,26 +5509,29 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] 视频输入状态重写失败 error_type=%s",
                            type(error).__name__)
 
-    # Runs after every other request hook, so history and late additions are covered too.
-    @filter.on_llm_request(priority=-1000001)
-    async def protect_companion_telegram_request(self, event: AstrMessageEvent, req):
+    # Finalize <companion_reply_presentation> inside on_llm_request before
+    # Telegram protection, tool sorting, and the KV-Cache drift sentinel so
+    # on_agent_begin never mutates messages[0].
+    @filter.on_llm_request(priority=-1000002)
+    async def finalize_companion_core_media_request(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
-        from .astrbot_host.telegram_request import protect_telegram_request
-        protect_telegram_request(event, req)
-
-    # Finalize <companion_reply_presentation> inside on_llm_request before tool sorting
-    # and the KV-Cache drift sentinel so on_agent_begin never mutates messages[0].
-    @filter.on_llm_request(priority=-1000001)
-    async def finalize_companion_core_media_request(self, event: AstrMessageEvent, req):
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
             return
         from .astrbot_host.core_reply_media_prompt import finalize_core_reply_media_request
         finalize_core_reply_media_request(event, req)
 
+    # Runs after every other mutating request hook, so history and late additions are covered too.
+    @filter.on_llm_request(priority=-1000003)
+    async def protect_companion_telegram_request(self, event: AstrMessageEvent, req):
+        if _is_host_wakeup_event(event):
+            return
+        from .astrbot_host.telegram_request import protect_telegram_request
+        protect_telegram_request(event, req)
+
     # Deterministic tool order prevents KV-cache prefix busts on AstrBot <= v4.29.4.
-    @filter.on_llm_request(priority=-1000002)
+    @filter.on_llm_request(priority=-1000004)
     async def stabilize_companion_request_tool_order(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
@@ -5272,7 +5559,7 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     # Purely read-only observation after every request hook (including third-party
     # hooks and canonical tool sorting). Never mutates req and never touches SQLite.
-    @filter.on_llm_request(priority=-1000003)
+    @filter.on_llm_request(priority=-1000005)
     async def observe_companion_kv_prefix_drift(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
@@ -5288,14 +5575,14 @@ class PrivateCompanionV2StagingPlugin(Star):
             pass
 
     # AstrBot rebuilds image notices after the request hooks; the assembled messages get the same pass.
-    @filter.on_agent_begin(priority=-1000001)
+    @filter.on_agent_begin(priority=-1000002)
     async def protect_companion_telegram_messages(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
             return
         from .astrbot_host.telegram_request import protect_telegram_messages
         protect_telegram_messages(event, run_context)
 
-    @filter.on_agent_begin(priority=-1000000)
+    @filter.on_agent_begin(priority=-1000001)
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
             return
@@ -5592,12 +5879,41 @@ class PrivateCompanionV2StagingPlugin(Star):
             try:
                 submit(_apply)
                 return
-            except Exception:
-                pass
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 末尾反馈入队失败，改走后台线程落盘 target=%s error_type=%s",
+                    target, type(error).__name__,
+                )
         try:
-            _apply()
-        except Exception:
-            pass
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                _apply()
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 末尾反馈同步落盘失败 target=%s error_type=%s",
+                    target, type(error).__name__,
+                )
+            return
+        tasks = getattr(self, "_trailing_feedback_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._trailing_feedback_tasks = tasks
+        task = loop.create_task(asyncio.to_thread(_apply), name="companion-v2:trailing-user-feedback")
+        tasks.add(task)
+
+        def _on_feedback_done(done: asyncio.Task) -> None:
+            tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.warning(
+                    "[CompanionV2] 末尾反馈后台落盘失败 target=%s error_type=%s",
+                    target, type(exc).__name__,
+                )
+
+        task.add_done_callback(_on_feedback_done)
 
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):
