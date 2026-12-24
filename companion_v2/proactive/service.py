@@ -2776,7 +2776,7 @@ class ProactiveContacts:
                 if not job.administrator_test and self.history is not None:
                     snap = self.history.conversation.capture(job.context, at,
                         limit=min(max(4, hist_count), prefs.values["generation_history_limit"]),
-                        max_chars=min(2048, prefs.values["history_max_chars"]))
+                        max_chars=prefs.values["history_max_chars"])
                     dlg = self.history.conversation.read(snap, job.context, at, round_metadata=True)
                 last_rep = None
                 if not job.administrator_test and self.history is not None and prefs.values["dedup_last_message_enabled"]:
@@ -2866,6 +2866,7 @@ class ProactiveContacts:
             plan_turns = extract_multi_turn_history(
                 dialogue,
                 history,
+                last_reply=last_reply,
                 max_turns=int(preferences.values.get("cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS)),
                 timezone_name=preferences.values["quiet_timezone"],
             )
@@ -3206,6 +3207,18 @@ class ProactiveContacts:
                         idle_mins = max(0.0, (at - datetime.fromisoformat(last_input_iso)).total_seconds() / 60.0)
                     except ValueError:
                         idle_mins = None
+                cadence_timing = _recent_timing(
+                    dialogue,
+                    history,
+                    last_reply,
+                    at,
+                    timezone_name=preferences.values["quiet_timezone"],
+                )
+                latest_dialogue_mins = (
+                    cadence_timing.get("minutes_since_latest_dialogue")
+                    if isinstance(cadence_timing, dict)
+                    else None
+                )
                 cadence_telemetry = analyze_recent_cadence(
                     cadence_history,
                     purpose=job.intent.purpose,
@@ -3215,6 +3228,7 @@ class ProactiveContacts:
                     unanswered_streak=unanswered_count,
                     unanswered_afterglow=afterglow_turn,
                     idle_minutes=idle_mins,
+                    minutes_since_latest_dialogue=latest_dialogue_mins,
                 )
                 if casual_cadence and not is_official_alert and (job.plan is None or job.plan["decision"] == "send"):
                     if cadence_engine == "auto_jev":
@@ -3302,6 +3316,7 @@ class ProactiveContacts:
                 multi_turns = extract_multi_turn_history(
                     dialogue,
                     history,
+                    last_reply=last_reply,
                     max_turns=cache_turns,
                     timezone_name=preferences.values["quiet_timezone"],
                 )
@@ -4712,6 +4727,7 @@ class ProactiveContacts:
                 extract_multi_turn_history(
                     dialogue,
                     history,
+                    last_reply=last_reply,
                     max_turns=int(
                         preferences.values.get(
                             "cache_sharing_history_turns", DEFAULT_CACHE_SHARING_HISTORY_TURNS,
