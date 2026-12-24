@@ -66,7 +66,7 @@ from .configuration import FEATURE_SWITCHES
 from .ownership import role_owner, role_schedule_key
 from . import humanized
 from . import mood
-from .continuity import read_active_life_lease
+from .continuity import infer_mid_chat_routine_lease, read_active_life_lease
 from .routine_settlement import (
     RECENTLY_ENDED_LOOKBACK,
     SETTLED_ROUTINE_LOOKBACK,
@@ -2295,6 +2295,16 @@ class StateMaintenance:
                 return {"state": "skipped", "reason": "state_review_changed"}
             if self.foreground_busy(context) or (not manual and self._sleep_wake_at(context, now) is not None):
                 return {"state": "deferred", "retry_at": review["retry_at"]}
+        # Pre-flight foreground busy gate: defer periodic background state
+        # maintenance BEFORE preparing/firing a 37k-char LLM call instead of
+        # burning 26s of inference only to discard on state_foreground_busy.
+        if not manual and not intervention and self.foreground_busy(context):
+            retry_at = self.tasks.now() + timedelta(seconds=60)
+            logger.info(
+                "[CompanionV2] 状态维护前置忙检跳过：前台会话活跃，延迟至 %s 再执行",
+                stamp(retry_at),
+            )
+            return {"state": "deferred", "reason": "state_foreground_busy", "retry_at": stamp(retry_at)}
         job = self.prepare(context, instruction, request_id, intervention=intervention,
                            expected_input_epoch=expected_input_epoch,
                            combined_calendar_job=combined_calendar_job)
@@ -2859,13 +2869,19 @@ class StateMaintenance:
             default_guidance="state_cycle" not in overrides,
         )
         schedule_source = job.get("recent_calendar") or job["calendar"]
+        mid_chat_routine_lease = infer_mid_chat_routine_lease(
+            job.get("recent_assistant_replies"),
+            now=job["at"],
+            existing_lease=job.get("active_life_lease"),
+        )
+        effective_life_lease = job.get("active_life_lease") or mid_chat_routine_lease
         settled_routine_receipts = build_settled_routine_receipts(
             schedule_source,
             at=job["at"],
             timezone_name=tz_policy.effective_role_timezone,
             sleep_execution=sleep_execution,
             activities=job["activities"],
-            active_life_lease=job.get("active_life_lease"),
+            active_life_lease=effective_life_lease,
         )
         raw_today = job.get("today")
         if isinstance(raw_today, Mapping):
@@ -2943,6 +2959,7 @@ class StateMaintenance:
             **({"state_age_minutes": state_age_minutes} if state_age_minutes is not None else {}),
             **({"recent_turn_clock": recent_turn_clock} if recent_turn_clock else {}),
             **({"active_life_lease": job["active_life_lease"]} if job.get("active_life_lease") else {}),
+            **({"mid_chat_routine_lease": mid_chat_routine_lease} if mid_chat_routine_lease else {}),
             **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
             **({"dialogue_state_delta": job["dialogue_stale"]["state_delta"]}
                if isinstance(job.get("dialogue_stale"), dict) and job["dialogue_stale"].get("state_delta") else {}),
@@ -3000,6 +3017,11 @@ class StateMaintenance:
         logger.debug("[CompanionV2][开发者追踪] 状态维护提示词 task=%s instruction=%r role_instruction=%r materials=%r",
                      run.task.task_id, request.instruction, request.role_instruction,
                      tuple(material.payload for material in request.context.materials))
+        if not job.get("manual") and not job.get("intervention") and self.foreground_busy(context):
+            raise TaskError(
+                "state_foreground_busy",
+                "defer state maintenance before LLM call while foreground conversation is active",
+            )
         self._dispatched.add(run.task.task_id)
         calendar_items, calendar_rejected = (), ()
         mood_error = None
