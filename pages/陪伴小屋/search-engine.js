@@ -358,7 +358,7 @@
     ["为什么不回消息", "不回消息", "消息没发出去", "吞消息", "跳过原因", "回复诊断", "开口闸门", "私聊接话判断", "投递账本"],
     ["太费钱", "省钱", "省流", "降本", "计价与汇率", "高价时段替代", "闲时省钱替代", "每日 Token 软限额", "省Token工具模式", "精简工具", "lean"],
     ["爆显存", "显存不足", "显存占满", "释放显存", "自动释放显存", "ComfyUI", "生图模型", "comfyui_idle_unload_seconds"],
-    ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "fallback_provider_ids", "ja_fallback_provider_ids"],
+    ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "fallback_provider_ids", "zh_fallback_provider_ids", "ja_fallback_provider_ids", "en_fallback_provider_ids"],
     ["语音转文字", "听写", "识别我说话", "语音识别", "stt", "stt_mode", "stt_provider_id"],
     ["全双工", "随时打断", "边听边说", "实时对讲", "realtime_duplex_enabled"],
     ["说话时压低电影声音", "避让降音", "播放降音", "duck_video_volume"],
@@ -1050,6 +1050,12 @@
   /* Resolve the canonical in-cottage entry that already edits a given `_conf_schema.json`
    * key, so global search merges schema aliases onto the real workspace entry instead of
    * emitting duplicate rows or polling 4s for a dotted data-wb-field. */
+  const VOICE_MODEL_CENTER_FIELDS = new Set([
+    "provider_id", "zh_provider_id", "ja_provider_id", "en_provider_id",
+    "fallback_provider_ids", "zh_fallback_provider_ids", "ja_fallback_provider_ids", "en_fallback_provider_ids",
+    "private_zh_provider_id", "private_ja_provider_id", "private_en_provider_id",
+    "group_zh_provider_id", "group_ja_provider_id", "group_en_provider_id",
+  ]);
   function pluginConfigCanonicalOwner(itemOrPath) {
     const path = typeof itemOrPath === "string" ? itemOrPath : String(itemOrPath?.path || itemOrPath?.field || "");
     if (!path || !path.includes(".")) return null;
@@ -1088,6 +1094,7 @@
     }
     if (section === "voice_reply") {
       if (HOST_OPTION_VOICE_FIELDS.has(field)) return { group: "voice_reply", field };
+      if (VOICE_MODEL_CENTER_FIELDS.has(field)) return { group: "models.surface", field: `voice_${field}` };
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)
           || HOST_ONLY_VOICE_BRIDGE_FIELDS.has(field) || field.startsWith("voice_")) {
         return null;
@@ -1112,23 +1119,101 @@
     if (section === "runtime" && field.startsWith("kv_history_compaction_")) {
       return { group: "kv_history_compaction", field };
     }
+    if (path === "runtime.pre_first_token_steering_enabled" || (section === "runtime" && field.startsWith("async_subagent_"))) {
+      return { group: "host.model_runtime", field };
+    }
+    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning") {
+      return { group: "host.reasoning_trim", field: path };
+    }
+    if (path === "media.layered_image_decay_enabled" || path === "media.layered_image_active_max_edge") {
+      return { group: "host.layered_image", field };
+    }
+    if (path === "model.thinking_empty_reply_continuation_enabled") {
+      return { group: "host.model_resilience", field };
+    }
     return null;
   }
 
   /* Map backend _conf_schema.json section prefixes to their exact in-cottage target. */
   function pluginConfigLocation(item) {
-    if (item && item.location && typeof item.location === "object" && item.location.tab) {
-      return { ...item.location };
-    }
     const path = String(item?.path || "");
     const section = String(item?.section || "");
     const field = String(item?.field || "");
-    if (path === "trim_historical_reasoning") {
+    /* Direct cottage controls that supersede stale host_config_only catalog metadata. */
+    if (path === "runtime.pre_first_token_steering_enabled" || (section === "runtime" && field.startsWith("async_subagent_"))) {
       return {
-        next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
-        selector: "#maintenanceWorkspace",
-        hostConfigHint: "可在 AstrBot 后台的插件配置中修改「裁剪历史轮次的未签名思考」。",
+        next: "manage", tab: "decision", decisionView: "tempo",
+        root: "#groupToolBudgetWorkspace",
+        targetField: field,
+        selector: `#asyncSubagentWorkspaceSection [data-wb-field="${field}"], #asyncSubagentWorkspaceSection [data-search-key="runtime.${field}"], #asyncSubagentWorkspaceSection`,
+        cottageControl: true,
       };
+    }
+    if (path === "model.thinking_empty_reply_continuation_enabled") {
+      return {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        targetField: field,
+        selector: `#modelRuntimeHostWorkspace [data-wb-field="${field}"], #modelResilienceSection, #modelRuntimeHostWorkspace`,
+        cottageControl: true,
+      };
+    }
+    if (path === "trim_historical_reasoning" || path === "trim_signed_historical_reasoning") {
+      return {
+        next: "manage", tab: "maintenance", subtab: "cache",
+        root: "#kvCompactionWorkspace",
+        targetField: path,
+        selector: `#reasoningTrimSection [data-wb-field="${path}"], #reasoningTrimSection [data-search-key="${path}"], #reasoningTrimSection`,
+        cottageControl: true,
+      };
+    }
+    if (path === "media.layered_image_decay_enabled" || path === "media.layered_image_active_max_edge") {
+      return {
+        next: "manage", tab: "understanding", understandingTab: "image",
+        root: "#contextImageWorkspace",
+        targetField: field,
+        selector: `#layeredImageSection [data-wb-field="${field}"], #layeredImageSection [data-search-key="${path}"], #layeredImageHostWorkspace`,
+        cottageControl: true,
+      };
+    }
+    if (section === "private_debounce_semantic" && ["threshold", "maximum_wait_ms", "inference_timeout_ms", "model_dir"].includes(field)) {
+      const apiField = `semantic_debounce_${field}`;
+      return {
+        next: "manage", tab: "decision", decisionView: "tempo",
+        root: "#groupToolBudgetWorkspace",
+        targetField: apiField,
+        selector: `#semanticDebounceHostSection [data-wb-field="${apiField}"], #semanticDebounceHostSection [data-search-key="${path}"], #semanticDebounceHostSection`,
+        cottageControl: true,
+      };
+    }
+    if (path === "runtime.tool_result_compaction_preset") {
+      return {
+        next: "manage", tab: "decision", decisionView: "tempo",
+        root: "#groupToolBudgetWorkspace",
+        targetField: "tool_result_compaction_preset",
+        selector: '#groupToolBudgetWorkspace [data-wb-field="tool_result_compaction_preset"], #groupToolBudgetWorkspace',
+        cottageControl: true,
+      };
+    }
+    if (path === "runtime.group_natural_view_without_laya_enabled") {
+      return {
+        next: "manage", tab: "decision", subtab: "laya", decisionView: "laya",
+        root: "#layaControlCenter",
+        targetField: "group_natural_view_without_laya_enabled",
+        selector: '[data-laya-hub-row="group_natural_view_without_laya_enabled"], #layaControlCenter',
+        cottageControl: true,
+      };
+    }
+    if (section === "cep_v2_activity_grants" || path === "cep_v2_activity_grants" || path.startsWith("cep_v2_activity_grants.")) {
+      return {
+        next: "manage", tab: "action",
+        root: "#cepAuthorizationWorkspace",
+        selector: "#cepAuthorizationWorkspace",
+        cottageControl: true,
+      };
+    }
+    if (item && item.location && typeof item.location === "object" && item.location.tab) {
+      return { ...item.location };
     }
     if (path === "model.provider_id") {
       return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector: "#shared-model-provider" } };
@@ -1213,6 +1298,13 @@
       if (HOST_OPTION_VOICE_FIELDS.has(field)) {
         return { next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#voiceReplyPolicyWorkspace", targetField: field };
       }
+      if (VOICE_MODEL_CENTER_FIELDS.has(field)) {
+        const target = `voice_${field}`;
+        return {
+          next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace",
+          targetField: target, selector: `[data-voice-field="${target}"], #modelWorkspace`, cottageControl: true,
+        };
+      }
       if (HOST_ONLY_VOICE_COOLDOWN_FIELDS.has(field)) {
         return {
           next: "manage", tab: "expression", subtab: "voice", expressionModule: "expression-voice", root: "#replyWorkspace",
@@ -1238,14 +1330,15 @@
           next: "manage", tab: "decision", subtab: "laya", decisionView: "laya",
           root: "#layaControlCenter",
           selector: '[data-laya-hub-row="qq_pre_reply_reaction.picker_mode"], #layaControlCenter',
+          cottageControl: true,
         };
       }
       return {
         next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
-        root: "#expression-panel-expression-platform",
+        root: "#pokePolicyWorkspace",
         targetField: field,
-        selector: `#qqReactionPolicySection [data-wb-field="${field}"], #qqReactionPolicySection, #pokePolicyWorkspace, #expression-panel-expression-platform`,
-        hostConfigHint: "「QQ 回复前表情」可在「表情与平台动作」中直接调整，也可在 AstrBot 后台「插件配置 → QQ 回复前表情」中修改。",
+        selector: `#qqReactionPolicySection [data-wb-field="${field}"], #qqReactionPolicySection, #pokePolicyWorkspace`,
+        cottageControl: true,
       };
     }
     if (section === "qq_emoji_react") {
@@ -1253,8 +1346,8 @@
         next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
         root: "#pokePolicyWorkspace",
         targetField: field,
-        selector: `#qqEmojiReactPolicySection [data-wb-field="${field}"]`,
-        hostConfigHint: "「QQ 主动贴表情」可在「表达 → 平台动作」中直接调整，也可在 AstrBot 后台「插件配置 → QQ 主动贴表情」中修改。",
+        selector: `#qqEmojiReactPolicySection [data-wb-field="${field}"], #qqEmojiReactPolicySection, #pokePolicyWorkspace`,
+        cottageControl: true,
       };
     }
     if (section === "mobile") {
@@ -2982,6 +3075,136 @@
     return entries;
   }
 
+  // Canonical field keys from the configuration registry. The page's editor
+  // names predate those groups and remain accepted as search aliases.
+  const registryGroups = Object.freeze({
+    quota: "conversation.media_quota", image_review: "conversation.image_review",
+    "image.output": "conversation.image_output", busy_gate: "conversation.busy_gate",
+    reaction: "expression.reaction", budget: "model.budget", recall: "conversation.recall",
+    web_understanding: "conversation.web", relay: "conversation.relay",
+    life: "role.life", role_profile: "role.profile", relationship_profile: "relationship.profile",
+    group_participation: "conversation.group_participation",
+  });
+  const MODEL_FIELDS = Object.freeze({
+    provider: "主模型提供方", fallback: "备用模型提供方", prompt: "附加提示词",
+    max_output_tokens: "输出上限", timeout_seconds: "请求超时", replacement_rules: "替换规则",
+    fallback_on_refusal: "拒答替代", refusal_terms: "拒答匹配词", replacement_scope: "替换作用范围",
+  });
+
+  const layaConnectionFields = [
+    ["astrbot_provider_id", "AstrBot 判断提供商", "AstrBot 判断提供商"],
+    ["local_model_path", "本地检查点目录", "本地 Python 包"],
+    ["request_format", "接口格式", "远程 HTTP 服务"],
+    ["endpoint", "服务地址", "远程服务", ["网关地址", "SystemOne 服务地址", "Workers AI 地址", "Gemini Decision 服务地址"]],
+    ["remote_model", "判断模型名", "远程服务"],
+    ["api_key", "服务密钥", "远程服务", ["API Key"]],
+    ["proxy", "代理地址", "远程服务"],
+    ["timeout_seconds", "调用超时（秒）"],
+  ];
+  function dedicatedEditorEntries() {
+    const decisionFields = [["turn_state", "判断是否说完"], ["action", "判断对话行为"], ["reply_intent", "判断回复意图"], ["reply_style", "判断表达风格"], ["reply_form", "判断回复形式"], ["segment_mode", "判断分段倾向"], ["tool_need", "判断能力需求"]];
+    const displayDimensions = window.CompanionAppearancePage?.displayDimensions || [
+      ["density","显示密度",[]], ["radius","圆角",[]], ["typeScale","字号",[]], ["motion","动效",[]],
+    ];
+    return [
+    ...displayDimensions.map(([key,label,options,help]) => ({
+      group:"appearance.page", groupTitle:"外观与设置", section:"layout", sectionTitle:"显示维度",
+      field:"appearance_" + key, path:"appearance." + key, label, help,
+      aliases:[key, ...options.map(([,name]) => name), ...(key === "motion" ? ["减少动效","减少动态效果"] : [])],
+      location:{next:"manage",tab:"appearance",root:"#appearanceWorkspace",
+        selector:`[data-ap-dim="${key}"][aria-pressed="true"]`},
+    })),
+    ...layaConnectionFields.map(([field, title, requirement, extra=[]]) => ({
+      group:"models.laya", groupTitle:"模型与连接", section:"laya", sectionTitle:"决策模型",
+      field, path:"laya."+field, label:"Laya "+title, aliases:[title,field,...extra],
+      location:{next:"manage",tab:"models",modelsTab:"laya",root:"#modelWorkspace",
+        selector:`[data-laya-field="${field}"]:enabled, [data-laya-field="mode"]:enabled`,
+        readySelector:'[data-laya-field="mode"]:enabled',targetField:field,
+        conditionalParentHint:requirement?`${title}仅在选择「${requirement}」时可用，本次跳转保留当前接入方式。`:""},
+    })),
+    ...decisionFields.map(([key,title,help]) => ({
+      group:"models.laya", groupTitle:"模型与连接", section:"decision_fields", sectionTitle:"决策分类",
+      field:key, path:"laya.decision_fields."+key, label:"Laya "+title, help:help||"选择此分类是否参与判断。", aliases:[title,key],
+      location:{next:"manage",tab:"models",modelsTab:"laya",root:"#modelWorkspace",selector:`[data-laya-decision="${key}"]:enabled`},
+    })),
+    ];
+  }
+
+  const TASK_POLICY_LABELS = Object.freeze({
+    reasoning_policies: "思考强度",
+    streaming_policies: "流式传输",
+  });
+  function taskPolicyLocation(field, kind = "") {
+    const parent = `model.${field}`;
+    const path = kind ? `${parent}.${kind}` : parent;
+    return {
+      next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg", root: "#modelWorkspace",
+      selector: kind
+        ? `[data-task-policy="${field}"][data-policy-task="${kind}"], [data-search-key="${parent}"]`
+        : `[data-search-key="${path}"]`,
+      targetField: path, conditionalParentHint: kind ? "此任务当前不可用，请核对本次运行的任务目录。" : "",
+    };
+  }
+
+  function canonicalSettingPath(entry) {
+    const group = entry?.group, field = entry?.field;
+    if (!group || !field) return "";
+    if (entry.path) return entry.path;
+    if (group.startsWith("plugin_config.")) return field;
+    if (group === "group_tool_budget") return `runtime.${field}`;
+    if (group === "forward_intake") return `runtime.forward_${field}`;
+    if (group === "private_access_installation" && field.startsWith("stranger_")) return `private_access.${field}`;
+    if (group === "huawei.health" && ["health_enabled", "health_proactive_enabled"].includes(field)) {
+      return `conversation.perception.${field}`;
+    }
+    if (field.includes(".") && group !== "proactive.contact") return field;
+    return `${registryGroups[group] || group}.${field}`;
+  }
+
+  function cottageFieldLocation(item) {
+    const { section, path, field } = item;
+    if (section === "performance") {
+      const profile = field === "profile";
+      return { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace",
+        selector: profile ? "[data-tuning-profile][aria-checked=true], [data-tuning-profile]" : "[data-tuning-advanced-toggle]" };
+    }
+    if (section === "native_v2" && path === "native_v2.output.comfyui.idle_unload_seconds") {
+      return { next: "manage", tab: "output", outputTab: "capabilities", root: "#outputLocalWorkspace",
+        targetField: "comfyui.idle_unload_seconds", fieldAttr: "data-output-native-field",
+        conditionalParentHint: "此项用于 ComfyUI 生图后端。请先核对当前后端。" };
+    }
+    if (["staging", "target", "multi_host"].includes(section)) {
+      const legacy = section !== "multi_host";
+      const key = item.template || path;
+      const selector = key.endsWith(".personas") ? "#topology-roles"
+        : key.endsWith(".group_targets") ? "#group-target-panel"
+        : key.endsWith(".targets") ? "#topology-sessions"
+        : field === "enabled" ? "#runtime-state" : "#profile";
+      return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector },
+        bindingPath: path, legacy, template: item.template || "" };
+    }
+    if (section === "voice_reply" && field === "drift_bridge_mode") {
+      return { next: "manage", tab: "expression", expressionModule: "expression-voice",
+        root: "#voiceReplyPolicyWorkspace", selector: '[data-search-key="voice_reply.drift_bridge_mode"]' };
+    }
+    return pluginConfigLocation(item);
+  }
+
+  function catalogLocation(item) {
+    const owned = item.config_view === "陪伴小屋";
+    const location = owned ? cottageFieldLocation(item) : pluginConfigLocation(item);
+    if (owned || !location) return location;
+    if (location.cottageControl) return location;
+    const hasDirectControl = Boolean(location.workspaceFocus || location.targetField || location.tuningField);
+    const nativeOnly = item.template
+      || (item.ui_surface === "host_config_only" && !hasDirectControl)
+      || (!!location.hostConfigHint && !location.workspaceFocus && !location.targetField)
+      || (item.section === "voice_reply" && !HOST_OPTION_VOICE_FIELDS.has(item.field) && !location.targetField)
+      || (item.section === "model" && !hasDirectControl);
+    return nativeOnly ? { ...location, template: item.template, nativeConfig: { plugin: "astrbot_plugin_private_companion", path: item.path } }
+      : location;
+  }
+
   function catalogEntries(catalog) {
     if (!catalog || typeof catalog !== "object") return [];
     const entries = [];
@@ -3044,7 +3267,9 @@
       ],
       "model.fallback_provider_ids": ["多备选模型链", "备选模型列表", "全局多备用模型", "fallback_provider_ids"],
       "voice_reply.fallback_provider_ids": ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "备用语音切换"],
+      "voice_reply.zh_fallback_provider_ids": ["中文TTS故障转移", "中文语音备用链", "中文多TTS容灾", "中文语音失败备用"],
       "voice_reply.ja_fallback_provider_ids": ["日语TTS故障转移", "日语语音备用链", "日语多TTS容灾", "日语语音失败备用"],
+      "voice_reply.en_fallback_provider_ids": ["英语TTS故障转移", "英语语音备用链", "英语多TTS容灾", "英语语音失败备用", "英文语音备用链"],
       "dsh_tasks.enabled": ["DSH 桥接", "DSH 任务桥接", "DSH 开关"],
       "dsh_tasks.endpoint_path": ["DSH endpoint.json", "DSH 桥接地址"],
       "dsh_tasks.summary_provider_id": ["DSH 摘要模型", "DSH 前置摘要模型"],
