@@ -26,10 +26,10 @@ window.CompanionReplyPage = (() => {
     attention_anchor_policy: {strict: "紧扣原题", balanced: "自然回扣（默认）", loose: "自由展开"},
     group_attention_drift_level: {"": "跟随私聊默认", off: "关闭", subtle: "轻微联想", lively: "活泼吐槽", scattered: "跳跃漫游"},
     group_attention_anchor_policy: {"": "跟随私聊默认", strict: "紧扣原题", balanced: "自然回扣", loose: "自由展开"},
-    group_auto_quote_policy: {auto: "自动按场景决定", probabilistic: "概率引用", always: "总是引用", never: "从不自动引用"},
+    group_auto_quote_policy: {auto: "自动按场景决定", probabilistic: "概率引用", smart_pushed: "智能跟楼引用（有人插话自动引用）", always: "总是引用", never: "从不自动引用"},
     private_interrupt_mode: {text_only: "仅打断纯文字回复（默认）", all: "允许打断全部回复", off: "关闭回复中打断"},
     group_air_guard_mode: {prompt_hint: "温和提示", hard_debt: "硬节奏防话痨"},
-    reply_quote_policy: {classic: "经典引用", smart_gap: "智能距离引用", probabilistic: "自然距离引用"},
+    reply_quote_policy: {classic: "经典引用", smart_gap: "智能距离引用", probabilistic: "概率引用", smart_pushed: "智能跟楼引用（有人插话自动引用）"},
     group_debounce_preset: {
       off: "关闭防抖 · 逐条响应",
       standard: "标准合并 · 推荐（默认）",
@@ -135,6 +135,7 @@ window.CompanionReplyPage = (() => {
       style_prompt: "表达风格提示词",
       passive_cadence_enabled: "启用日常对话防单调节奏守卫",
       passive_cadence_engine: "日常对话防单调节奏引擎",
+      passive_cadence_opener_diversity_enabled: "日常回复开场句式自然去重",
       content_cleanup_enabled: "启用文字清理",
       content_cleanup_mode: "清理方式", content_cleanup_scope: "清理范围",
       content_cleanup_rule: "清理正则", content_cleanup_words: "清理词列表",
@@ -215,6 +216,10 @@ window.CompanionReplyPage = (() => {
       group_conversation_followup_max_turns: "每次唤醒最多自动续接轮数",
       group_talk_value: "群聊自然看群活跃度",
       group_natural_view_without_laya_enabled: "无 Laya 时启用自然看群",
+      group_zone_c_temporal_elision_enabled: "群聊热对话轻量时间线（省略重复时间戳）",
+      group_laya_peer_framing_enabled: "Laya 群友同辈视角（去助手审题感）",
+      group_voluntary_silence_enabled: "群聊看懂后允许自主静默",
+      group_post_gen_freshness_gate_enabled: "群聊生成后时效新鲜度复核",
       group_air_guard_window_seconds: "接话统计窗口（秒）",
       group_air_guard_max_bot_replies: "窗口内连续回复参考上限",
       group_air_guard_cooldown_seconds: "密集接话收口期（秒）",
@@ -276,7 +281,9 @@ window.CompanionReplyPage = (() => {
       voice_provider_id: "通用 TTS 扩展", voice_zh_provider_id: "中文 TTS 扩展",
       voice_ja_provider_id: "日语 TTS 扩展", voice_en_provider_id: "英语 TTS 扩展",
       voice_fallback_provider_ids: "语音备用模型顺序",
+      voice_zh_fallback_provider_ids: "中文语音备用模型顺序",
       voice_ja_fallback_provider_ids: "日语语音备用模型顺序",
+      voice_en_fallback_provider_ids: "英语语音备用模型顺序",
       voice_private_zh_provider_id: "私聊 · 中文 TTS", voice_private_ja_provider_id: "私聊 · 日语 TTS",
       voice_private_en_provider_id: "私聊 · 英语 TTS", voice_group_zh_provider_id: "群聊 · 中文 TTS",
       voice_group_ja_provider_id: "群聊 · 日语 TTS", voice_group_en_provider_id: "群聊 · 英语 TTS",
@@ -330,12 +337,17 @@ window.CompanionReplyPage = (() => {
       group_attention_anchor_policy: "为群聊单独覆盖话题回扣策略；留空表示跟随上方私聊默认设置。",
       group_talk_value: "角色级默认与单群可覆盖的自然看群活跃度（0–1；0 表示沿用宿主或关闭自然加权）。",
       group_natural_view_without_laya_enabled: "未启用 Laya 语义决策时，仍允许按群聊自然看群活跃度参与非点名跟话判断；默认关闭。",
-      group_auto_quote_policy: "控制群聊自动附加消息引用的策略：自动按场景决定、按概率引用、总是引用或从不自动引用。",
+      group_auto_quote_policy: "控制群聊自动附加消息引用的策略：自动按场景决定、概率引用、智能跟楼引用（有人插话被顶起时自动引用）、总是引用或从不自动引用。",
       private_interrupt_mode: "当角色正在思考或分段发送私聊回复时收到你的新消息：默认仅打断纯文字回复并合并新消息；可选允许打断全部回复或关闭打断。",
       enable_humanized_expression: "勾选后，下面的额外表达提示会与所选风格叠加；自由模式下关闭即可移除这段提示。",
       humanized_expression_prompt: "最多 4000 字。约束模式使用此正文；留空使用内置默认文本。勾选“追加拟人表达提示”后，在自由或引导模式也会额外注入。本对象与群聊各自保存。",
       passive_cadence_enabled: "默认开启。仅在检测到连续问句收尾、反复用「刚/刚才」起句、客服套话收尾或简短闲聊长篇漂移时，于本轮用户侧注入一行简短节奏微调；健康轮次零额外提示词，不改动系统提示词前缀缓存。",
       passive_cadence_engine: "命中单调连击时选择姿态辅助引擎：「自动优先 Laya JEV」优先复用「模型与连接 → Laya」快速识别当前聊天姿态，未配置时静默回退本地 0ms 规则且绝不静默消耗付费模型；「轻量 LLM 辅助」复用「模型与连接 → 任务路由」中的轻量任务路由辅助判断；「仅本地规则」全程零延迟本地规则检测。",
+      passive_cadence_opener_diversity_enabled: "默认关闭（可在灵动升级中一键开启）。连续多轮回复时避免反复用相同的语气词或固定开场白起句，让每轮接话更自然有活人感。",
+      group_zone_c_temporal_elision_enabled: "默认关闭（可在灵动升级中一键开启）。群聊密集连发时自动省略短间隔内的重复时间戳，节省上下文并让时间线更贴近真实看群体验。",
+      group_laya_peer_framing_enabled: "默认关闭（可在灵动升级中一键开启）。让 Laya 以同群群友而非后台客服的视角理解上下文与接话时机，减少审题感和机械腔。",
+      group_voluntary_silence_enabled: "默认关闭（可在灵动升级中一键开启）。模型看懂群聊语境且判断此时不需要强行插嘴时，允许主动保持自然静默，不硬凑尬聊。",
+      group_post_gen_freshness_gate_enabled: "默认关闭（可在灵动升级中一键开启）。群聊长回复生成完毕准备发送前，再次复核原话题是否已被新消息刷走，避免发出已经过时的回复。",
       content_cleanup_enabled: "用于主动消息和普通私聊、群聊的文字回复，默认开启。发送前按所选方式整理文字；关闭时不执行清理。需要调整说法时优先补充上方提示词。",
       content_cleanup_scope: "可多选：句首处理每段开头，句中处理不贴首尾的匹配，句尾处理每段末尾；勾选需要的位置即可，支持任意组合。",
       content_cleanup_words: "按所选位置逐字清理词条。例如填入“。”和“，”并选择“句尾”，即可保留句中标点、清理每段末尾；也可添加空格、换行或制表符。",
@@ -352,7 +364,7 @@ window.CompanionReplyPage = (() => {
       forward_message_adaptation_enabled: "关闭后不展开合并转发中的节点内容、媒体和阅读提示。",
       component_order: "用上下箭头调整顺序；留空时使用平台与回复组件的自然顺序。",
       reply_quote_enabled: "仅引用本轮已固定的触发消息；不会搜索或引用其他会话。",
-      reply_quote_policy: "智能距离引用会优先在消息已被其他发言隔开或回复等待较久时加上引用；自然距离引用按楼层与间隔灵活决定。",
+      reply_quote_policy: "智能距离引用会优先在消息已被其他发言隔开或回复等待较久时加上引用。",
       reply_quote_group_enabled: "关闭后只影响群聊，不改变私聊引用设置。",
       reply_quote_first_part_only: "开启后，拆成多段时只在第一段附上引用。",
       reply_quote_skip_chars: "回复去空白后不超过此字数时不附引用；0 表示不跳过。",
@@ -381,13 +393,17 @@ window.CompanionReplyPage = (() => {
       voice_min_speech_chars: "默认 0（关闭，始终按当前语音规则配音）。设为大于 0（如 6）时，日常闲聊中清洗后有效字数少于该阈值的极短回复将跳过配音、纯文字秒回；明确求语音、唱歌或 ASMR 哄睡不受此限制。",
       voice_max_speech_chars: "单块语音最大字数，超出后会按句末标点自动拆成多条连续语音，不会截断丢字；长语音或慢速耳语建议设为 200–400。",
       voice_timeout_seconds: "等待合成的最长时间，超时退回文字。",
-      voice_provider_id: "角色级绑定，私聊与群聊共用。",
+      voice_provider_id: "支持角色通用默认与单窗口覆盖；在「模型与连接 → 语音模型」统一配置。",
       voice_zh_provider_id: "留空时跟随通用扩展。",
       voice_ja_provider_id: "留空时跟随通用扩展。",
       voice_en_provider_id: "留空时跟随通用扩展。",
       voice_fallback_provider_ids: "主 TTS 失败或超时时依次尝试。主模型和备用模型合计最多尝试 5 个不同的 ID。",
-      voice_ja_fallback_provider_ids: "日语主模型失败时先尝试这里的模型，再按通用备用顺序尝试。",
+      voice_zh_fallback_provider_ids: "中文主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
+      voice_ja_fallback_provider_ids: "日语主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
+      voice_en_fallback_provider_ids: "英语主模型失败时先尝试这里的模型，再按通用备用顺序尝试（最多 5 个）。",
       voice_private_zh_provider_id: "可选，优先于通用与语种绑定。",
+      voice_group_ambient_max_stale_seconds: "文字发出后超过此时间才补语音，会标记为迟到。0 表示不标记。是否补发仍要核对已有回复与收件人。",
+      voice_stream_read_idle_timeout_seconds: "仅影响支持流式读取的语音服务。0 关闭空闲计时，整体合成时限仍生效。",
       voice_private_ja_provider_id: "可选，优先于通用与语种绑定。",
       voice_private_en_provider_id: "可选，优先于通用与语种绑定。",
       voice_group_zh_provider_id: "可选，优先于通用与语种绑定。",
@@ -523,7 +539,8 @@ window.CompanionReplyPage = (() => {
                 "strip_action_brackets_enabled", "attention_drift_level", "attention_anchor_policy",
                 "group_attention_drift_level", "group_attention_anchor_policy",
                 "enable_humanized_expression", "humanized_expression_prompt",
-                "passive_cadence_enabled", "passive_cadence_engine"]},
+                "passive_cadence_enabled", "passive_cadence_engine",
+                "passive_cadence_opener_diversity_enabled"]},
       {id: "cleanup", title: "文字整理", help: "",
        fields: ["content_cleanup_enabled", "content_cleanup_mode", "content_cleanup_scope",
                 "content_cleanup_rule", "content_cleanup_words", "content_replacement_enabled",
@@ -551,7 +568,9 @@ window.CompanionReplyPage = (() => {
       {id: "group_continuation", title: "连续对话与熔断", help: "续接由模型判断是否需要回应，轮数上限防止无限跟答。",
        fields: ["group_conversation_followup_enabled", "group_conversation_followup_seconds",
                 "group_conversation_followup_max_turns", "group_talk_value",
-                "group_natural_view_without_laya_enabled"]},
+                "group_natural_view_without_laya_enabled",
+                "group_zone_c_temporal_elision_enabled", "group_laya_peer_framing_enabled",
+                "group_post_gen_freshness_gate_enabled"]},
       {id: "group_debounce", title: "群聊节奏 · 群聊防抖", help: "按角色默认或单个群聊选择预设档位，保存后下一条群消息即刻热生效；单群可随时一键恢复跟随角色。",
        fields: ["group_debounce_enabled", "group_debounce_preset",
                 "group_debounce_min_ms", "group_debounce_max_ms", "group_debounce_total_ms",
@@ -569,7 +588,8 @@ window.CompanionReplyPage = (() => {
        fields: ["private_reply_decision_enabled", "private_reply_decision_min_confidence",
                 "private_reply_decision_wait_seconds", "private_reply_decision_max_silent_per_hour"]},
       {id: "silence_policy", title: "沉默策略", help: "统一管理哪些情况允许自动沉默；具体窗口与阈值仍在下方各分区调整。忙碌与休息闸门使用下方独立设置，它们只延期、不取消。Laya 的 wait/silent 与未点名群聊旁听仍由决策和群聊参与设置控制。",
-       fields: ["recall_silence_enabled", "private_closing_guard_enabled", "group_air_guard_enabled"]},
+       fields: ["recall_silence_enabled", "private_closing_guard_enabled", "group_air_guard_enabled",
+                "group_voluntary_silence_enabled"]},
       {id: "group_air_guard", title: "空气护栏 · 细则", help: "按连续回复轮数与冷却时长防止群聊过度接话，明确点名始终可回应。",
        fields: ["group_air_guard_mode", "group_high_intensity_enabled", "group_air_guard_window_seconds", "group_air_guard_max_bot_replies",
                 "group_air_guard_cooldown_seconds", "group_air_guard_polite_loop_limit"]},
@@ -611,10 +631,6 @@ window.CompanionReplyPage = (() => {
        fields: ["voice_generation_mode", "voice_conversion_scope", "voice_segment_mode",
                 "voice_delivery_mode", "voice_position", "voice_language", "voice_foreign_text_mode",
                 "voice_direction_mode"]},
-      {id: "voice_engine", title: "声线与 TTS 引擎", help: "角色级绑定，私聊与群聊共用；语种留空时跟随通用扩展。",
-       fields: ["voice_provider_id", "voice_zh_provider_id",
-                "voice_ja_provider_id", "voice_en_provider_id",
-                "voice_fallback_provider_ids", "voice_ja_fallback_provider_ids"]},
       {id: "voice_limits", title: "长度与超时", help: "",
        fields: ["voice_min_speech_chars", "voice_max_speech_chars", "voice_timeout_seconds", "voice_stream_read_idle_timeout_seconds",
                 "voice_drift_bridge_mode", "voice_group_ambient_max_stale_seconds"]},
@@ -628,9 +644,6 @@ window.CompanionReplyPage = (() => {
        fields: ["voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
                 "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
                 "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone"]},
-      {id: "voice_channels", title: "私聊 / 群聊覆盖", help: "同一语种可为私聊和群聊指定不同的 TTS；留空时沿用上面的语种绑定。",
-       fields: ["voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
-                "voice_group_zh_provider_id", "voice_group_ja_provider_id", "voice_group_en_provider_id"]},
       {id: "components", title: "引用与消息组件", help: "",
        fields: ["component_order", "reply_quote_enabled", "reply_quote_policy", "reply_quote_group_enabled",
                  "group_auto_quote_policy",
@@ -654,7 +667,9 @@ window.CompanionReplyPage = (() => {
       group_wakeup_owner_direct_words: "word-list",
       file_understanding_format_groups: "word-list",
       voice_fallback_provider_ids: "tts-fallback-list",
+      voice_zh_fallback_provider_ids: "tts-fallback-list",
       voice_ja_fallback_provider_ids: "tts-fallback-list",
+      voice_en_fallback_provider_ids: "tts-fallback-list",
     },
     chipOptions: {
       content_cleanup_scope: {mode: "multi", options: ["leading", "middle", "trailing"],
@@ -733,9 +748,17 @@ window.CompanionReplyPage = (() => {
         maxItems: 5, maxChars: 512,
         emptyText: "暂未配置备用模型，主引擎失败时将直接退回文字",
       },
+      voice_zh_fallback_provider_ids: {
+        maxItems: 5, maxChars: 512,
+        emptyText: "中文留空时直接沿用通用备用顺序",
+      },
       voice_ja_fallback_provider_ids: {
         maxItems: 5, maxChars: 512,
-        emptyText: "留空时直接沿用通用备用顺序",
+        emptyText: "日语留空时直接沿用通用备用顺序",
+      },
+      voice_en_fallback_provider_ids: {
+        maxItems: 5, maxChars: 512,
+        emptyText: "英语留空时直接沿用通用备用顺序",
       },
     },
     rows: {prompt: 4, style_prompt: 5, humanized_expression_prompt: 6,
@@ -751,9 +774,17 @@ window.CompanionReplyPage = (() => {
         "语音备用模型顺序", "语音备用链", "多TTS故障转移", "TTS故障转移", "语音失败备用",
         "TTS容灾", "备用语音切换", "voice_fallback_provider_ids", "voice_reply.fallback_provider_ids", "fallback_provider_ids",
       ],
+      voice_zh_fallback_provider_ids: [
+        "中文语音备用模型顺序", "中文TTS故障转移", "中文语音备用链", "中文多TTS容灾",
+        "中文语音失败备用", "voice_zh_fallback_provider_ids", "voice_reply.zh_fallback_provider_ids", "zh_fallback_provider_ids",
+      ],
       voice_ja_fallback_provider_ids: [
         "日语语音备用模型顺序", "日语TTS故障转移", "日语语音备用链", "日语多TTS容灾",
         "日语语音失败备用", "voice_ja_fallback_provider_ids", "voice_reply.ja_fallback_provider_ids", "ja_fallback_provider_ids",
+      ],
+      voice_en_fallback_provider_ids: [
+        "英语语音备用模型顺序", "英语TTS故障转移", "英语语音备用链", "英语多TTS容灾",
+        "英语语音失败备用", "英文语音备用链", "voice_en_fallback_provider_ids", "voice_reply.en_fallback_provider_ids", "en_fallback_provider_ids",
       ],
       part_gap_mode: ["按模型输出速度", "零间隔", "气泡速度", "打字停顿", "气泡间隔", "分段间隔方式", "part_gap_mode"],
       part_gap_ms: ["按模型输出速度", "零间隔", "气泡速度", "0毫秒", "0ms", "固定段间隔", "part_gap_ms"],
@@ -768,10 +799,15 @@ window.CompanionReplyPage = (() => {
       group_attention_anchor_policy: ["群聊话题锚定", "群聊回扣策略", "group_attention_anchor_policy"],
       group_talk_value: ["看群活跃度", "群聊活跃度", "自然看群", "talk_value", "group_talk_value", "runtime.group_talk_value"],
       group_natural_view_without_laya_enabled: ["无 Laya 自然看群", "无Laya自然看群", "自然看群无Laya", "group_natural_view_without_laya_enabled"],
-      group_auto_quote_policy: ["群聊自动引用", "概率引用", "群引用策略", "auto_quote", "group_auto_quote_policy", "runtime.group_auto_quote_policy"],
+      group_auto_quote_policy: ["群聊自动引用", "概率引用", "智能跟楼引用", "smart_pushed", "群引用策略", "auto_quote", "group_auto_quote_policy", "runtime.group_auto_quote_policy"],
+      group_zone_c_temporal_elision_enabled: ["轻量时间线", "时间线省略", "Zone-C", "省略时间戳", "去时间戳", "group_zone_c_temporal_elision_enabled"],
+      group_laya_peer_framing_enabled: ["群友视角", "同辈视角", "Laya同辈视角", "去审题感", "peer_framing", "group_laya_peer_framing_enabled"],
+      group_voluntary_silence_enabled: ["自主静默", "群聊不强行接话", "自然静默", "group_stay_silent", "voluntary_silence", "group_voluntary_silence_enabled"],
+      group_post_gen_freshness_gate_enabled: ["新鲜度复核", "时效复核", "生成后复核", "still_fits", "防过时回复", "group_post_gen_freshness_gate_enabled"],
+      passive_cadence_opener_diversity_enabled: ["开场去重", "防固定开头", "开场句式多样性", "句式去重", "opener_diversity", "passive_cadence_opener_diversity_enabled"],
       private_interrupt_mode: ["私聊打断", "私聊插话打断", "打断回复", "回复中打断", "private_interrupt_mode"],
       group_air_guard_mode: ["读空气", "防话痨", "硬节奏防话痨", "温和提示"],
-      reply_quote_policy: ["智能引用", "智能距离引用", "自然距离引用", "按距离引用"],
+      reply_quote_policy: ["智能引用", "智能距离引用", "按距离引用"],
       model_failure_notice: [
         "兜底文案", "模型失败", "失联回复", "故障兜底", "防OOC", "破功", "model_failure_notice",
       ],
@@ -953,8 +989,8 @@ window.CompanionReplyPage = (() => {
 
   const expressionModuleSections = {
     "expression-text": ["segment", "style", "cleanup"],
-    "expression-voice": ["voice", "voice_render", "voice_engine", "voice_limits",
-      "voice_primary", "voice_extra", "voice_asmr", "voice_channels"],
+    "expression-voice": ["voice", "voice_render", "voice_limits",
+      "voice_primary", "voice_extra", "voice_asmr"],
     "expression-platform": ["components", "checks"],
   };
   const expressionSectionModules = Object.fromEntries(Object.entries(expressionModuleSections)
@@ -1219,6 +1255,152 @@ window.CompanionReplyPage = (() => {
       + `<span>点击先看人话前后对比，确认后再应用；不满意随时一键撤销。</span></div>`
       + `<div class="preset-strip-grid">${cards}</div>${undoBanner}</section>`;
   }
+  const VOICE_ENGINE_FIELD_SET = new Set([
+    "voice_provider_id", "voice_zh_provider_id", "voice_ja_provider_id", "voice_en_provider_id",
+    "voice_fallback_provider_ids", "voice_zh_fallback_provider_ids", "voice_ja_fallback_provider_ids", "voice_en_fallback_provider_ids",
+    "voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
+    "voice_group_zh_provider_id", "voice_group_ja_provider_id", "voice_group_en_provider_id",
+  ]);
+  function parseVoiceFallbackIds(raw) {
+    const items = Array.isArray(raw) ? raw : String(raw ?? "").split(/[,，;；\r\n]+/);
+    const seen = new Set(), out = [];
+    for (const part of items) {
+      const id = String(part ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= 5) break;
+    }
+    return out;
+  }
+  function voiceCatalogProvider(id) {
+    if (!id) return null;
+    return (state.status?.tts?.providers || []).find(provider => provider.id === id) || null;
+  }
+  function resolveEffectiveVoiceForLanguage(settings, langKey, channel = "") {
+    const lang = ["zh", "ja", "en"].includes(langKey) ? langKey : "zh";
+    const chVal = (channel === "private" || channel === "group")
+      ? String(settings?.[`voice_${channel}_${lang}_provider_id`] || "").trim() : "";
+    const langVal = String(settings?.[`voice_${lang}_provider_id`] || "").trim();
+    const defaultVal = String(settings?.voice_provider_id || "").trim();
+    const providerId = chVal || langVal || defaultVal;
+    const source = chVal ? "channel" : langVal ? "language" : defaultVal ? "default" : "session";
+    const sourceLabel = source === "channel"
+      ? (channel === "group" ? "群聊覆盖" : "私聊覆盖")
+      : source === "language" ? "语种专用"
+        : source === "default" ? "跟随通用"
+          : "AstrBot 会话";
+    const providers = state.status?.tts?.providers || [];
+    const loaded = !providerId ? providers.length > 0 : Boolean(voiceCatalogProvider(providerId));
+    return { providerId, source, sourceLabel, loaded, label: providerLabel(providerId) };
+  }
+  function resolveEffectiveVoiceBinding(settings) {
+    const merged = { ...(state.status?.settings || {}), ...(settings || {}) };
+    const rawLang = String(merged.voice_language || "zh").trim().toLowerCase();
+    const lang = ["zh", "ja", "en"].includes(rawLang) ? rawLang : "zh";
+    const targetKind = state.status?.scope_kind || window.CompanionProduct?.target?.()?.scope_kind || "";
+    const channel = state.status?.scope === "window" && (targetKind === "private" || targetKind === "group")
+      ? targetKind : "";
+    const active = resolveEffectiveVoiceForLanguage(merged, lang, channel);
+    const hasAnyExplicitBinding = [
+      merged.voice_provider_id,
+      merged.voice_zh_provider_id, merged.voice_ja_provider_id, merged.voice_en_provider_id,
+      merged.voice_private_zh_provider_id, merged.voice_private_ja_provider_id, merged.voice_private_en_provider_id,
+      merged.voice_group_zh_provider_id, merged.voice_group_ja_provider_id, merged.voice_group_en_provider_id,
+    ].some(v => Boolean(String(v || "").trim()));
+    return { ...active, lang, channel, hasAnyExplicitBinding, merged };
+  }
+  function voiceEngineSummaryMarkup(settings) {
+    const { merged, lang: activeLang, channel } = resolveEffectiveVoiceBinding(settings);
+    const providers = state.status?.tts?.providers || [];
+    const defaultId = String(merged.voice_provider_id || "").trim();
+    const defaultLoaded = !defaultId ? providers.length > 0 : Boolean(voiceCatalogProvider(defaultId));
+    const genFallbacks = parseVoiceFallbackIds(merged.voice_fallback_provider_ids);
+    const langFallbackRows = [
+      ["zh", "中文备用链", parseVoiceFallbackIds(merged.voice_zh_fallback_provider_ids)],
+      ["ja", "日语备用链", parseVoiceFallbackIds(merged.voice_ja_fallback_provider_ids)],
+      ["en", "英语备用链", parseVoiceFallbackIds(merged.voice_en_fallback_provider_ids)],
+    ].filter(([, , list]) => list.length > 0);
+    const channelEntries = [
+      ["私聊 · 中文", merged.voice_private_zh_provider_id],
+      ["私聊 · 日语", merged.voice_private_ja_provider_id],
+      ["私聊 · 英语", merged.voice_private_en_provider_id],
+      ["群聊 · 中文", merged.voice_group_zh_provider_id],
+      ["群聊 · 日语", merged.voice_group_ja_provider_id],
+      ["群聊 · 英语", merged.voice_group_en_provider_id],
+    ].filter(([, val]) => Boolean(String(val || "").trim()));
+
+    const winOverrides = (Array.isArray(state.status?.window_override_fields) && state.status.window_override_fields.length)
+      ? state.status.window_override_fields.filter(f => VOICE_ENGINE_FIELD_SET.has(f))
+      : Object.entries(state.status?.provenance || {})
+          .filter(([f, p]) => VOICE_ENGINE_FIELD_SET.has(f) && p?.layer === "window" && p?.explicit === true)
+          .map(([f]) => f);
+    const shadowed = (state.status?.shadowed_window_fields || []).filter(f => VOICE_ENGINE_FIELD_SET.has(f));
+    const scopeBadge = state.status?.scope === "window"
+      ? (winOverrides.length
+        ? `<span class="voice-engine-scope-badge is-window">当前窗口已单独覆盖（${winOverrides.length} 项）</span>`
+        : '<span class="voice-engine-scope-badge">当前窗口 · 跟随角色通用默认</span>')
+      : (shadowed.length
+        ? `<span class="voice-engine-scope-badge is-shadowed">存在窗口单独覆盖（${shadowed.length} 项）</span>`
+        : '<span class="voice-engine-scope-badge">角色通用默认</span>');
+
+    const langTiles = [["zh", "中文"], ["ja", "日语"], ["en", "英语"]].map(([code, name]) => {
+      const eff = resolveEffectiveVoiceForLanguage(merged, code, channel);
+      const isCurrent = code === activeLang;
+      const srcClass = eff.source === "language" || eff.source === "channel" ? "is-override"
+        : eff.source === "default" ? "is-follow" : "";
+      const dotClass = !eff.providerId ? "" : eff.loaded ? "is-ok" : "is-miss";
+      return `<div class="voice-engine-tile${isCurrent ? " is-active-lang" : ""}" data-voice-summary-lang="${code}">
+        <div class="voice-engine-tile-top">
+          <small><i class="voice-engine-dot ${dotClass}" aria-hidden="true"></i>${e(name)}${isCurrent ? " · 当前语种" : ""}</small>
+          <span class="voice-engine-src ${srcClass}">${e(eff.sourceLabel)}</span>
+        </div>
+        <strong title="${e(eff.label)}">${e(eff.label)}</strong>
+        <em>${eff.providerId ? (eff.loaded ? "已加载" : "未加载") : "未指定时由会话默认提供"}</em>
+      </div>`;
+    }).join("");
+
+    const activeEff = resolveEffectiveVoiceForLanguage(merged, activeLang, channel);
+    const renderFbChips = (list, primaryId) => list.length
+      ? list.map((id, i) => {
+          const isDup = Boolean(primaryId && id === primaryId);
+          return `<span class="voice-engine-fb-chip${isDup ? " is-dup" : ""}" title="${isDup ? "与主模型相同，故障时会自动跳过" : ""}">${i + 1}. ${e(providerLabel(id))}${isDup ? "（与主模型重复）" : ""}</span>`;
+        }).join("")
+      : "<span>未配置</span>";
+    const langFallbackMarkup = langFallbackRows.length
+      ? langFallbackRows.map(([code, label, list]) => {
+          const langEff = resolveEffectiveVoiceForLanguage(merged, code, channel);
+          return `<span class="voice-engine-foot-item" data-voice-summary-fb="${code}"><b>${e(label)}：</b>${renderFbChips(list, langEff.providerId)}</span>`;
+        }).join("")
+      : '<span class="voice-engine-foot-item" data-voice-summary-lang-fb-empty><b>分语种备用链：</b><span>未单独配置（中/日/英沿用通用备用）</span></span>';
+
+    return `<section class="voice-engine-summary" data-voice-engine-summary aria-label="当前语音引擎摘要">
+      <div class="voice-engine-summary-head">
+        <div class="voice-engine-summary-title">
+          <p class="voice-engine-summary-kicker">TTS ENGINE · 唯一真相源</p>
+          <h3>当前语音引擎摘要 ${scopeBadge}</h3>
+          <p>声线绑定、语种覆盖、备用容灾链与试听统一在「模型与连接 → 语音模型」管理，保存后此处实时同步。</p>
+        </div>
+        <a class="button small primary voice-engine-summary-cta" href="#manage/models/voice" data-go="manage" data-manage="models" data-manage-subtab="voice" data-voice-engine-jump>${icon("audio-lines")}前往语音模型中心配置 ↗</a>
+      </div>
+      <div class="voice-engine-summary-grid">
+        <div class="voice-engine-tile" data-voice-summary-default>
+          <div class="voice-engine-tile-top">
+            <small><i class="voice-engine-dot ${!defaultId ? "" : defaultLoaded ? "is-ok" : "is-miss"}" aria-hidden="true"></i>通用默认 TTS</small>
+            <span class="voice-engine-src">${defaultId ? "全局默认" : "跟随会话"}</span>
+          </div>
+          <strong title="${e(providerLabel(defaultId))}">${e(providerLabel(defaultId))}</strong>
+          <em>${defaultId ? (defaultLoaded ? "各语种留空时继承" : "服务未加载") : "跟随 AstrBot 当前会话"}</em>
+        </div>
+        ${langTiles}
+      </div>
+      <div class="voice-engine-summary-foot">
+        <span class="voice-engine-foot-item" data-voice-summary-fb="general"><b>通用备用链：</b>${renderFbChips(genFallbacks, activeEff.providerId)}</span>
+        ${langFallbackMarkup}
+        <span class="voice-engine-foot-item"><b>私聊 / 群聊覆盖：</b><span>${channelEntries.length ? `${channelEntries.length} 项（${e(channelEntries.map(([k, v]) => `${k}：${v}`).join("；"))}）` : "无渠道覆盖"}</span></span>
+      </div>
+    </section>`;
+  }
   function voiceHeroMarkup() {
     const draft = draftSettings();
     if (!draft) {
@@ -1227,30 +1409,35 @@ window.CompanionReplyPage = (() => {
         + `<h2>正在读取语音设置…</h2>`
         + `<p class="voice-hero-lede">连上配置工作台后，这里会说明下一轮会怎么朗读。</p></div></section>`;
     }
-    const enabled = draft.voice_enabled === true;
-    const rawProbability = Number(draft.voice_probability ?? 1);
+    const resolved = resolveEffectiveVoiceBinding(draft);
+    const merged = resolved.merged;
+    const enabled = merged.voice_enabled === true;
+    const rawProbability = Number(merged.voice_probability ?? 1);
     const probability = Number.isFinite(rawProbability)
       ? Math.max(0, Math.min(100, Math.round(rawProbability * 100))) : 100;
-    const language = choiceText("voice_language", draft.voice_language);
-    const trigger = choiceText("voice_trigger_mode", draft.voice_trigger_mode);
-    const segment = choiceText("voice_segment_mode", draft.voice_segment_mode);
-    const delivery = choiceText("voice_delivery_mode", draft.voice_delivery_mode);
-    const provider = providerLabel(draft.voice_provider_id);
+    const language = choiceText("voice_language", merged.voice_language);
+    const trigger = choiceText("voice_trigger_mode", merged.voice_trigger_mode);
+    const segment = choiceText("voice_segment_mode", merged.voice_segment_mode);
+    const delivery = choiceText("voice_delivery_mode", merged.voice_delivery_mode);
+    const provider = resolved.label;
+    const providerChipText = resolved.providerId && resolved.source !== "session"
+      ? `${provider}（${resolved.sourceLabel}）` : provider;
     const reading = enabled && probability > 0;
     const title = !enabled ? "语音朗读已关闭"
       : probability <= 0 ? "触发概率为 0，暂时不会朗读"
       : "下一轮可能带上朗读";
-    const guidance = reading ? voiceConflictGuidance(draft) : null;
+    const guidance = reading ? voiceConflictGuidance(merged) : null;
     const alert = !enabled ? "文字会照常发送；需要声音时再打开「启用语音」，不会影响其他表达设置。"
       : probability <= 0 ? "当前触发概率是 0；把「触发概率」调高后才会合成语音。"
-      : !draft.voice_provider_id ? "还没有绑定 TTS 扩展；在「模型与连接 → 语音」里选好发音人与音色后才会真的出声。"
+      : !resolved.providerId && !resolved.hasAnyExplicitBinding
+        ? "还没有绑定 TTS 扩展；在「模型与连接 → 语音模型」里选好发音人与音色后才会真的出声。"
       : guidance ? guidance.message
       : "";
     const chips = [
       ["触发", trigger],
       ["语种", language],
       ["概率", `${probability}%`],
-      ["声线", provider],
+      ["声线", providerChipText],
     ].map(([label, value]) => `<span class="voice-chip"><small>${e(label)}</small>`
       + `<strong title="${e(value)}">${e(value)}</strong></span>`).join("");
     /* 波形高度固定成一组，避免每次重绘跳动；纯装饰，不读屏。 */
@@ -1269,8 +1456,8 @@ window.CompanionReplyPage = (() => {
         ? `<button type="button" class="button small" data-voice-preset="${e(guidance.preset)}">${icon("sparkles")}${e(guidance.actionLabel)}</button>`
         : "")
       + `<button type="button" class="button small" data-voice-jump="voice">${icon("sliders-horizontal")}调整开关与触发</button>`
-      + `<a class="button small" href="#manage/models">${icon("audio-lines")}配置 TTS 引擎 ↗</a></div>`
-      + `<p class="voice-hero-hint">TTS 在「模型与连接」配置；页尾的全局语音总开关也要开启。</p></div>`
+      + `<a class="button small" href="#manage/models/voice" data-go="manage" data-manage="models" data-manage-subtab="voice">${icon("audio-lines")}配置 TTS 引擎 ↗</a></div>`
+      + `<p class="voice-hero-hint">声线与 TTS 引擎统一在「模型与连接 → 语音模型」配置；页尾的全局语音总开关也要开启。</p></div>`
       + `<div class="voice-hero-preview" aria-label="朗读效果预览">`
       + `<header><span class="voice-preview-dot" aria-hidden="true"></span><strong>朗读预览</strong>`
       + `<span class="voice-preview-badge">${e(language)} · ${e(segment)}</span></header>`
@@ -1278,6 +1465,7 @@ window.CompanionReplyPage = (() => {
       + `<div class="voice-wave" aria-hidden="true">${wave}</div>`
       + `<footer><span>${e(delivery)}</span><span>${e(provider)}</span></footer>`
       + `</div></section>`
+      + voiceEngineSummaryMarkup(draft)
       + (window.CompanionPresetDiffUndo?.renderUndoBanner?.("reply") || "");
   }
   function renderVoiceHero() {
@@ -3127,7 +3315,9 @@ window.CompanionReplyPage = (() => {
         voice_ja_provider_id: () => providerOptions("使用通用扩展"),
         voice_en_provider_id: () => providerOptions("使用通用扩展"),
         voice_fallback_provider_ids: () => providerOptions(""),
+        voice_zh_fallback_provider_ids: () => providerOptions(""),
         voice_ja_fallback_provider_ids: () => providerOptions(""),
+        voice_en_fallback_provider_ids: () => providerOptions(""),
         voice_private_zh_provider_id: () => providerOptions("跟随语种绑定"),
         voice_private_ja_provider_id: () => providerOptions("跟随语种绑定"),
         voice_private_en_provider_id: () => providerOptions("跟随语种绑定"),
@@ -3219,3 +3409,10 @@ window.CompanionReplyPage = (() => {
     get state() { return {instance, example: state.example, imageCount: state.imageCount,
       status: state.status, preview: state.preview, notice: state.notice, bad: state.bad}; }};
 })();
+
+
+
+
+
+
+

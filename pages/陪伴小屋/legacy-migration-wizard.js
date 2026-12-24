@@ -652,7 +652,7 @@ window.CompanionLegacyMigration = (() => {
       ${source.unreadable ? `<div class="setup-migration-statusline-alert"><span>${escape(source.reason || "旧版来源不可读")}</span></div>` : ""}
       <div class="setup-migration-statusline-actions">
         <button type="button" class="setup-migration-text-action" data-setup-legacy-action="legacy-scan">${legacyFinding ? "重新检测" : "检测来源"}</button>
-        <details class="setup-migration-source-manual">
+        <details class="setup-migration-source-manual" data-migration-detail="source-manual"${legacyOpenDetails.has("source-manual") ? " open" : ""}>
           <summary>手动指定来源</summary>
           <label class="setup-legacy-path"><span>旧版数据目录（可选）</span><input type="text" inputmode="text" autocomplete="off" spellcheck="false" data-setup-legacy="root" value="${escape(legacyRootDraft)}" placeholder="留空时自动查找"></label>
           <p class="setup-migration-micro">使用当前 AstrBot 所在设备/容器内的绝对路径（留空时自动查找）。</p>
@@ -1726,7 +1726,7 @@ window.CompanionLegacyMigration = (() => {
           disabled: !canApply || Boolean(review.stats().pending)})}
         <small class="setup-migration-micro">${review.stats().pending ? "先处理需确认的配置项" : "按当前逐项选择写入；也可以回到向导使用一键迁移"}</small>
       </div>
-      <details class="setup-migration-config-options"><summary>更多迁移选项</summary>
+      <details class="setup-migration-config-options" data-migration-detail="config-options"${legacyOpenDetails.has("config-options") ? " open" : ""}><summary>更多迁移选项</summary>
         ${legacyConfigScopeMarkup()}<div class="setup-actions">${legacyButton("legacy-plan", "重新读取配置对照")}</div>
       </details></section>`;
     const pending = !legacyFinding ? "尚未检查旧版来源；先完成只读检查，页面才会显示可迁移范围。"
@@ -3149,12 +3149,14 @@ window.CompanionLegacyMigration = (() => {
       return;
     }
     if (!event.target.matches?.("[data-migration-config-search]")) return;
-    const position = event.target.selectionStart;
+    if (event.isComposing) return;
+    const selStart = Number.isInteger(event.target.selectionStart) ? event.target.selectionStart : event.target.value.length;
+    const selEnd = Number.isInteger(event.target.selectionEnd) ? event.target.selectionEnd : selStart;
     configurationReview()?.search(event.target.value);
     render();
     const search = root?.querySelector("[data-migration-config-search]");
-    search?.focus();
-    if (position !== null) search?.setSelectionRange?.(position, position);
+    search?.focus({ preventScroll: true });
+    try { search?.setSelectionRange?.(selStart, selEnd); } catch {}
   }
   function onChange(event) {
     const input = event.target;
@@ -3604,6 +3606,7 @@ window.CompanionLegacyMigration = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("change", onChange);
     root.addEventListener("input", onInput);
+    root.addEventListener("compositionend", onInput);
     notice = "";
     legacyTargetId = legacyBotKey = legacyRoleId = legacyApi = "";
     legacyFinding = legacyPlan = legacyResult = null;
@@ -3685,6 +3688,7 @@ window.CompanionLegacyMigration = (() => {
       root.removeEventListener("click", onClick);
       root.removeEventListener("change", onChange);
       root.removeEventListener("input", onInput);
+      root.removeEventListener("compositionend", onInput);
     }
     root = null;
     legacyScopeRequestId++;
