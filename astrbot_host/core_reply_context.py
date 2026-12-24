@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -948,6 +949,25 @@ def _input_received_at(native_input, fallback):
     return getattr(native_input, "at", None) or getattr(native_input, "received_at", None) or fallback
 
 
+# Users may write an action toward the role in full-width brackets, for example
+# "【拍拍头】" or "【转账10元，备注买点好吃的】".  Each bracketed span is offered to
+# the model as a real interaction instead of as plain text.
+USER_ACTION_PATTERN = re.compile(r"【([^】]{1,120})】")
+USER_ACTION_INSTRUCTION = (
+    "下面是用户消息里【】括住的内容。"
+    "当它描述的是用户此刻对角色做出的动作，或交给角色的东西（拍拍头、抱一下、转账、点外卖、送东西等），"
+    "按已经真实发生、作用于角色本人来回应：肢体类按真实触感与情境反应；"
+    "物质类视为已经完成，不要说“只看到文字”“没收到”，也不要让用户重新操作。"
+    "反应可以嘴硬，但行动和情绪要诚实，之后可以在对话和日记里引用。"
+    "如果括住的只是标题、标签或强调（如【重要】），就当普通文字处理。没加【】的部分仍是普通对话。"
+)
+
+
+def extract_user_actions(text) -> tuple[str, ...]:
+    """Bracketed spans of ``text``, trimmed and in order; empty and oversized spans are dropped."""
+    return tuple(match.strip() for match in USER_ACTION_PATTERN.findall(str(text or "")) if match.strip())
+
+
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
                             official_knowledge_hits=None, include_official_knowledge=None,
@@ -1481,43 +1501,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     perception = optional("perception", conversation_perception, include_in_background=False)
 
-    if pin_cache is not None and pin_context_key and isinstance(perception, dict):
-        try:
-            _perc_decoded = json.loads(perception.get("context") or "{}")
-        except (TypeError, ValueError):
-            _perc_decoded = {}
-        _daily_static_cal = (
-            _extract_daily_static_calendar(_perc_decoded)
-            if isinstance(_perc_decoded, Mapping)
-            else {}
-        )
-        if _daily_static_cal:
-            try:
-                _cal_settings = perception_settings()
-                _cal_tz = conversation_timezone()[0]
-                _cal_sig = digest((
-                    _cal_settings.get("calendar_enabled"),
-                    _cal_settings.get("holiday_enabled"),
-                    _cal_settings.get("holiday_country"),
-                    _cal_settings.get("lunar_enabled"),
-                    _cal_settings.get("almanac_enabled"),
-                    _cal_settings.get("automatic_solar_terms_enabled"),
-                    _cal_tz,
-                ))[:12]
-            except Exception:
-                _cal_sig = "default"
-            _daily_cal_section = f"daily_calendar:{_cal_sig}"
-            _daily_cal_rendered = (
-                "\n\n" + DAILY_CALENDAR_PIN_HEADER + "\n"
-                + json.dumps(_daily_static_cal, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            )
-            _pin_static_section(
-                _daily_cal_section,
-                lambda rendered=_daily_cal_rendered: rendered,
-                delta_section_name="daily_calendar_delta",
-                has_owner=True,
-                emit_live_delta_when_changed=True,
-            )
+    # Keep midnight-changing daily calendar & personal dates OUT of the static
+    # system_prompt prefix so 00:00 date rollover (e.g. today: ["冬至"] -> [])
+    # never invalidates the downstream system prompt and conversation KV cache.
+    # Full calendar context stays cleanly in the dynamic per-turn perception tail.
 
     message_alias_map: dict[str, str] = {}
     message_alias_meta: dict[str, dict] = {}
@@ -2181,6 +2168,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         return _material_section("近期意识流", FOCUS_STREAM_INSTRUCTION, (material,)) if material else ""
 
     optional("focus_stream", focus_stream_section)
+
+    # 用户在【】里写下的动作按真实发生的互动交给模型；本轮消息里没有时这一小节为空。
+    def user_action_section():
+        actions = extract_user_actions(getattr(native_input, "text", None))
+        if not actions:
+            return ""
+        return _MaterialSection("用户的互动动作", USER_ACTION_INSTRUCTION,
+                                tuple({"kind": "user_action", "content": action} for action in actions))
+    optional("action_interactions", user_action_section)
     # 关键词材料：用户这轮问到余额这类需要现查的信息时，由调用方在异步阶段取好再传进来。
     # 这里只负责渲染，不发起请求——上下文构建是同步的，取数放在外面才不会阻塞事件循环。
     options = perception.get("options") if isinstance(perception, dict) else None

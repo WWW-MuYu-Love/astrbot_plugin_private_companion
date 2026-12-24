@@ -616,6 +616,45 @@ def _strip_hoisted_rules(text, hoisted_rules):
     return "\n".join(lines)
 
 
+def _format_group_addressee_framing(prepared: Mapping[str, Any] | None) -> str:
+    """Build compact per-turn ephemeral addressee & trigger posture cue for group chat.
+
+    Always injected as a temp ``TextPart`` (never mutates ``system_prompt``) so
+    KV-cache prefix hashes stay 100% invariant while making ``A -> B / A -> 群 /
+    A -> 你`` and ``TRIGGER_AT`` vs ``TRIGGER_ACTIVE`` crystal clear to the LLM.
+    """
+    if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return ""
+    admission = prepared.get("group_admission")
+    trigger = prepared.get("group_trigger")
+    if not isinstance(admission, Mapping) and not isinstance(trigger, Mapping):
+        return ""
+    admission = admission if isinstance(admission, Mapping) else {}
+    trigger = trigger if isinstance(trigger, Mapping) else {}
+    native = prepared.get("native_input")
+    principal = getattr(native, "principal", None)
+    speaker_label = str(
+        prepared.get("speaker_display_name")
+        or getattr(principal, "display_name", "")
+        or getattr(principal, "native_account_id", "")
+        or ""
+    ).strip()[:32] or "群友"
+    reason = str(admission.get("reason") or "").strip().lower()
+    explicit_at = bool(
+        admission.get("mentioned")
+        or trigger.get("mentioned")
+        or trigger.get("quoted_bot")
+        or trigger.get("native_wakeup")
+        or reason in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+    )
+    if explicit_at:
+        return f"[本轮对话指向] TRIGGER_AT | {speaker_label} -> 你（对方直接叫你/回复你，自然接住即可）"
+    if trigger.get("mentions_others"):
+        other_label = str(trigger.get("mentioned_other_name") or "其他群友").strip()[:32] or "其他群友"
+        return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> {other_label}（旁听顺口插话，简短自然，不抢主话头）"
+    return f"[本轮对话指向] TRIGGER_ACTIVE | {speaker_label} -> 群（自由顺流搭话，像普通群友一样自然接一句，不端架子）"
+
+
 def _compact_group_participation_hint(prepared, *, pre_settled_contract=False):
     """Compact dynamic admission facts paired with STATIC_GROUP_PARTICIPATION_RULES."""
     admission = prepared.get("group_admission")
@@ -1440,25 +1479,87 @@ async def _noop_async_lock():
     yield
 
 
+async def _finish_shielded_task(task: asyncio.Task[Any]) -> bool:
+    """Wait until *task* settles even if the outer task receives CancelledError."""
+    outer_cancelled = False
+    current = asyncio.current_task()
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done() and task.cancelled() and not (
+                current is not None and getattr(current, "cancelling", lambda: 0)() > 0
+            ):
+                break
+            outer_cancelled = True
+        except BaseException:
+            break
+    return outer_cancelled
+
+
+async def _exit_session_lock_safely(
+    cm: Any, exc_type: Any, exc_val: Any, exc_tb: Any
+) -> tuple[bool, bool]:
+    """Run ``cm.__aexit__`` to completion even under outer cancellation.
+
+    Returns ``(suppressed, outer_cancelled)``.
+    """
+    async def _run_exit() -> Any:
+        return await cm.__aexit__(exc_type, exc_val, exc_tb)
+
+    exit_task = asyncio.create_task(_run_exit())
+    outer_cancelled = await _finish_shielded_task(exit_task)
+    if exit_task.cancelled():
+        return False, outer_cancelled
+    exc = exit_task.exception()
+    if exc is not None:
+        raise exc
+    return bool(exit_task.result()), outer_cancelled
+
+
 @asynccontextmanager
 async def _bounded_session_lock(umo: str, *, timeout: float = _SESSION_LOCK_TIMEOUT_SECONDS):
     """Acquire AstrBot's per-UMO session lock with a bounded timeout to prevent deadlocks."""
     cm = _acquire_session_lock(umo)
+
+    async def _run_enter() -> Any:
+        return await cm.__aenter__()
+
+    enter_task = asyncio.create_task(_run_enter())
     entered = False
     try:
-        await asyncio.wait_for(cm.__aenter__(), timeout=timeout)
+        await asyncio.wait_for(asyncio.shield(enter_task), timeout=timeout)
         entered = True
     except BaseException:
+        if not enter_task.done():
+            enter_task.cancel()
+        outer_cancelled = await _finish_shielded_task(enter_task)
+        # If __aenter__() completed and acquired the lock on the exact timeout or
+        # cancellation tick, guarantee __aexit__(None, None, None) releases it.
+        if not enter_task.cancelled() and enter_task.exception() is None:
+            entered = True
         if entered:
-            await cm.__aexit__(*sys.exc_info())
+            try:
+                _, exit_cancelled = await _exit_session_lock_safely(cm, None, None, None)
+                outer_cancelled = outer_cancelled or exit_cancelled
+            except Exception:
+                logger.debug("[CompanionV2] 会话锁超时或取消后的兜底释放异常", exc_info=True)
+        if outer_cancelled:
+            raise asyncio.CancelledError()
         raise
     try:
         yield
     except BaseException:
-        if not await cm.__aexit__(*sys.exc_info()):
+        exc_type, exc_val, exc_tb = sys.exc_info()
+        suppressed, outer_cancelled = await _exit_session_lock_safely(cm, exc_type, exc_val, exc_tb)
+        if outer_cancelled:
+            raise asyncio.CancelledError()
+        if not suppressed:
             raise
     else:
-        await cm.__aexit__(None, None, None)
+        _, outer_cancelled = await _exit_session_lock_safely(cm, None, None, None)
+        if outer_cancelled:
+            raise asyncio.CancelledError()
 
 
 def _acquire_session_lock(umo: str):
@@ -3472,6 +3573,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
 
     perception_parts: dict[str, str] = {}
     wire_details = details
+    delta_metrics: dict[str, Any] = {}
     text = ""
     if details or (use_scene and reply_temp_hint):
         if details:
@@ -3507,6 +3609,8 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 wire_details,
                 reply_temperature_hint=reply_temp_hint,
                 turn_notes=turn_notes if isinstance(turn_notes, Mapping) else None,
+                elide_temporal=bool(delta_metrics.get("temporal_elided")),
+                elide_somatic=bool(delta_metrics.get("role_state_somatic_elided")),
             )
         else:
             try:
@@ -3523,6 +3627,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 ) if wire_details else ""
             except (TypeError, ValueError):
                 text = ""
+        addressee_line = _format_group_addressee_framing(prepared)
+        if addressee_line:
+            perception_parts["group_addressee"] = addressee_line
         if text:
             perception_parts["scene" if use_scene else "context"] = text
             state["_perception_background_injected"] = bool(details.get("companion_background"))
@@ -3531,6 +3638,10 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 or details.get("image_reference_material") or details.get("private_reply_context")
                 or details.get("astrbot_animated_image_understanding"))
 
+    if "group_addressee" not in perception_parts:
+        addressee_line = _format_group_addressee_framing(prepared)
+        if addressee_line:
+            perception_parts["group_addressee"] = addressee_line
     # Zone C ephemeral <companion_scene> block (CEP v2 external states / activity leases /
     # afterglows + active mobile life signals). Zero bytes when idle; never mutates system_prompt.
     scene_payload: dict[str, Any] = {}
@@ -3549,6 +3660,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             scene_text = ""
         if scene_text:
             perception_parts["external_scene"] = scene_text
+    addressee_line = _format_group_addressee_framing(prepared)
+    if addressee_line:
+        perception_parts["group_addressee"] = addressee_line
     if reply_temp_hint and not use_scene:
         perception_parts["temperature"] = reply_temp_hint
     for content in perception_parts.values():
@@ -3784,6 +3898,35 @@ def _maybe_apply_group_banter_fast_path(
             parts[:] = replacement_parts
         state.pop("_extension_prefix", None)
         state["_perception_policy"] = fast_block
+    elif isinstance(details, Mapping) and isinstance(parts, list):
+        # Mode 1 (same_model_low_thinking): keep system_prompt, func_tool, and contexts
+        # 100% untouched for KV-cache prefix stability, while slimming heavy somatic/schedule/
+        # almanac payloads out of the uncached Zone-C tail when present.
+        slimmed = slim_group_banter_details(details)
+        if slimmed != dict(details):
+            from astrbot.core.agent.message import TextPart
+            previous_prefixes = (_CONTEXT_PREFIX, _SCENE_PREFIX, "【本轮情绪底色】")
+            replacement_parts = [part for part in parts if not temporary_text(part).startswith(previous_prefixes)]
+            rebuilt = ""
+            if slimmed:
+                if use_scene:
+                    from .core_reply_zone_c_delta import render_companion_scene
+                    rebuilt = render_companion_scene(
+                        slimmed,
+                        reply_temperature_hint=reply_temp_hint,
+                        turn_notes=None,
+                        elide_temporal=True,
+                        elide_somatic=True,
+                    )
+                else:
+                    rebuilt = (
+                        _CONTEXT_PREFIX
+                        + json.dumps(slimmed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                        + _CONTEXT_SUFFIX
+                    )
+            if rebuilt:
+                replacement_parts.append(TextPart(text=rebuilt).mark_as_temp())
+            parts[:] = replacement_parts
 
     if steering_handle is not None and not is_steering_rerun:
         try:
