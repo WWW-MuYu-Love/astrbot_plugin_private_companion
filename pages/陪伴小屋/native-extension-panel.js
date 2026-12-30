@@ -425,7 +425,7 @@ window.CompanionNativeExtensionPanel = (() => {
       if (kind === "template_list") {
         const templateNames = Object.keys(field.templates || {}), rows = Array.isArray(value) ? value : [];
         const templateSelector = templateNames.length > 1 ? `<select aria-label="新增条目类型" data-native-template-kind="${escape(keyOf(path))}">${templateNames.map(name => `<option value="${escape(name)}">${escape(field.templates[name].name || name)}</option>`).join("")}</select>` : "";
-        return `<fieldset class="native-extension-templates" data-native-field-label="${escape(title)}"><legend>${escape(title)}</legend>${hint ? `<p class="native-extension-hint">${escape(hint)}</p>` : ""}<div data-native-template-list="${escape(keyOf(path))}">${rows.map((row, index) => {
+        return `<fieldset class="native-extension-templates" data-native-field-label="${escape(title)}" data-field="${escape(path.join("."))}"><legend>${escape(title)}</legend>${hint ? `<p class="native-extension-hint">${escape(hint)}</p>` : ""}<div data-native-template-list="${escape(keyOf(path))}">${rows.map((row, index) => {
           const templateName = field.templates?.[row.__template_key] ? row.__template_key : templateNames[0];
           const template = field.templates?.[templateName] || {items:{}};
           return `<section class="native-extension-template"><header><strong>${escape(row.name || template.name || "条目")} <span>${index + 1}</span></strong><button class="button small" type="button" data-native-remove="${escape(keyOf([...path, index]))}" aria-label="移除第 ${index + 1} 个${escape(title)}">移除</button></header>${Object.entries(template.items || {}).map(([child, descriptor]) =>
@@ -571,6 +571,18 @@ window.CompanionNativeExtensionPanel = (() => {
       if (this.draft.enabled === false) notes.push("现实触及总开关已关闭，可在「设备与终端」中启用。");
       if (mobile && !gateway) notes.push("手机网关已关闭。可先保存规则，再到「手机端连接与配对」启用网关。");
       if (this.device === "health") notes.push("任一来源开启即可接收手机健康数据。两项同时开启时，取较长的有效期。");
+      if (this.device === "mihome") {
+        const disabled = this.draft.enabled === false || this.draft.mihome?.enabled === false;
+        return `<div class="native-extension-panel device-policy-panel is-mihome">
+          <details class="mihome-settings" ${disabled || this.dirty ? "open" : ""}>
+            <summary><i data-lucide="settings-2" aria-hidden="true"></i>权限设置<span data-native-runtime></span><i data-lucide="chevron-down" aria-hidden="true"></i></summary>
+            ${notes.map(note => `<p class="device-policy-note">${note}</p>`).join("")}
+            <div class="device-policy-layout"><form data-native-form>${sections}${this.saveBar()}</form></div>
+            <div class="device-policy-toolbar">${links}</div>
+          </details>
+          <div data-native-management></div>
+        </div>`;
+      }
       return `<div class="native-extension-panel device-policy-panel is-${this.device}">
         <header class="device-policy-toolbar"><strong>全局设置</strong><span data-native-runtime></span><div>${links}</div></header>
         ${notes.map(note => `<p class="device-policy-note">${note}</p>`).join("")}
@@ -1156,7 +1168,9 @@ window.CompanionNativeExtensionPanel = (() => {
       this.record = record;
       if (changed) {
         this.draft = merge(clone(record.settings), edits); this.actionBusy = false;
-        this.render(); this.notice("管理操作已完成，未保存的设置修改已保留。");
+        this.render();
+        if (this.device === "mihome") this.management?.notice("设备设置已保存。");
+        else this.notice("管理操作已完成，未保存的设置修改已保留。");
       } else { this.refreshCameraPicker(); this.updateStatus(); this.updateDirty(); }
     }
     useHotkey(hotkey) {
