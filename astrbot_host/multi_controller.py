@@ -1168,6 +1168,7 @@ class AstrBotMultiController:
         self.restore_blocked = False
         runtime = StorageRuntime.open(data_root=root / "runtime", installation_id=settings.installation_id)
         runtime.backup_directory = backup_directory
+        runtime.reference_asset_limit = self.config.get("reference_asset_limit", 24)
         try:
             from .tuning_api import apply_host_performance_tuning
             apply_host_performance_tuning(self, runtime=runtime)
@@ -1250,7 +1251,7 @@ class AstrBotMultiController:
         active = [row for row in matches if row.get("enable")]
         candidates = active or matches
         name = candidates[0].get("type") if len(candidates) == 1 else None
-        return name if name in ("telegram", "discord", "webchat") else ""
+        return name if name in ("telegram", "discord", "vocechat", "webchat") else ""
 
     async def _open_async(self):
         if self.runtime is None:
@@ -1385,6 +1386,7 @@ class AstrBotMultiController:
 
         self.session.application.attach_laya_decision(laya_for_context)
         self.session.application.poke_policy_resolver = lambda: self.poke_policy
+        self.session.application.host_config_resolver = lambda: self.config
         if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
             self._laya_decision_port = register_laya_decision_port(
                 LayaDecisionPort(lambda: build_laya_decision_service(
@@ -1615,6 +1617,7 @@ class AstrBotMultiController:
                     self.runtime = await asyncio.to_thread(
                         StorageRuntime.open, data_root=root, installation_id=settings.installation_id)
                     self.runtime.backup_directory = backup_directory
+                    self.runtime.reference_asset_limit = self.config.get("reference_asset_limit", 24)
                 try:
                     runtime = self.runtime
                     if runtime is not None:
@@ -1960,6 +1963,10 @@ class AstrBotMultiController:
                 if (platform is None or not platform_client_matches(platform, ev_client)
                         or (connected and not native_client_connected(platform, route.account_id, ev_client))):
                     return None
+                if meta.name == "vocechat":
+                    lease = self._connections_for().acquire((meta.id, route.account_id), connected=connected)
+                    if lease.platform is not platform:
+                        return None
                 return target
             sender, login = event_peer_id(event), event_account_id(event)
             session_id = event_session_id(event)
@@ -1976,7 +1983,7 @@ class AstrBotMultiController:
             client = event_native_client(platform, event)
             if not platform_client_matches(platform, client):
                 return None
-            if meta.name in {"telegram", "discord", "webchat"}:
+            if meta.name in {"telegram", "discord", "vocechat", "webchat"}:
                 lease = self._connections_for().acquire((meta.id, login), connected=connected)
                 if lease.platform is not platform or lease.client is not client:
                     return None
